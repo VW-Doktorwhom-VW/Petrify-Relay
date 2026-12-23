@@ -10,9 +10,11 @@
 import { createServer } from "node:http";
 import { createSocket } from "node:dgram";
 import { networkInterfaces } from "node:os";
-import { createHash, randomBytes, timingSafeEqual } from "node:crypto";
+import { createHash, randomBytes, timingSafeEqual, verify as verifyEd25519 } from "node:crypto";
 import { readFile } from "node:fs/promises";
 import { URL } from "node:url";
+import { jellyfinMusicRequest } from "./jellyfin-music.mjs";
+import { missingContentRange } from "./jellyfin-range.mjs";
 
 const PORT = Number(process.env.PETRIFY_PORT || 8787);
 const DISCOVERY_PORT = Number(process.env.PETRIFY_DISCOVERY_PORT || 8788);
@@ -24,13 +26,129 @@ const playbackSnapshots = new Map();
 const diagnosticEvents = [];
 const transferStates = new Map();
 const pendingTransfers = new Map();
+const deviceCommandHistory = new Map();
+const devicePollBuckets = new Map();
+const TRANSFER_ACK_TIMEOUT_MS = Math.max(
+  100,
+  Number(process.env.PETRIFY_TRANSFER_TIMEOUT_MS) || 60_000,
+);
 const userByToken = new Map();
+const hlsPlaySessionAliases = new Map();
 const partyInvites = new Map();
+const RELAY_REQUIRE_LICENSE = process.env.RELAY_REQUIRE_LICENSE === "true";
+const LICENSE_ENFORCEMENT_ENABLED = process.env.LICENSE_ENFORCEMENT_ENABLED === "true";
+const RELAY_LICENSE_PUBLIC_KEY_PEM = process.env.RELAY_LICENSE_PUBLIC_KEY_PEM || "";
+const relayRateBuckets = new Map();
 let seq = 1;
 let activeId = "";
 let activeTrackId = "";
 // Sub-millisecond wall clock shared by party timing and /v1/time.
 const hrNow = () => performance.timeOrigin + performance.now();
+
+function b64UrlDecode(value) {
+  return Buffer.from(value.replace(/-/g, "+").replace(/_/g, "/"), "base64");
+}
+
+function relayEntitled(req) {
+  if (!LICENSE_ENFORCEMENT_ENABLED || !RELAY_REQUIRE_LICENSE) return true;
+  if (!RELAY_LICENSE_PUBLIC_KEY_PEM) return false;
+  const authorization = String(req.headers.authorization || "");
+  const match = /^Bearer\s+(.+)$/i.exec(authorization);
+  if (!match) return false;
+  const parts = match[1].trim().split(".");
+  if (parts.length !== 3) return false;
+  try {
+    const header = JSON.parse(b64UrlDecode(parts[0]).toString("utf8"));
+    const claims = JSON.parse(b64UrlDecode(parts[1]).toString("utf8"));
+    if (header.alg !== "EdDSA") return false;
+    if (!claims?.sub || claims.ent !== "pro" || !Array.isArray(claims.features) ||
+        !claims.features.includes("relay")) return false;
+    const now = Math.floor(Date.now() / 1000);
+    const grace = Math.max(0, Number(claims.offline_grace_days ?? 14)) * 86400;
+    if (!Number.isFinite(claims.exp) || now > Number(claims.exp) + grace) return false;
+    if (Number.isFinite(claims.iat) && Number(claims.iat) > now + 300) return false;
+    const signingInput = Buffer.from(`${parts[0]}.${parts[1]}`);
+    return verifyEd25519(null, signingInput, RELAY_LICENSE_PUBLIC_KEY_PEM, b64UrlDecode(parts[2]));
+  } catch {
+    return false;
+  }
+}
+
+function relayRateAllowed(req) {
+  const key = String(req.headers["x-petrify-device"] || req.socket.remoteAddress || "unknown").slice(0, 128);
+  const now = Date.now();
+  const bucket = relayRateBuckets.get(key) || { count: 0, resetAt: now + 60_000 };
+  if (now >= bucket.resetAt) {
+    bucket.count = 0;
+    bucket.resetAt = now + 60_000;
+  }
+  bucket.count += 1;
+  relayRateBuckets.set(key, bucket);
+  if (relayRateBuckets.size > 5000) {
+    for (const [oldKey, oldBucket] of relayRateBuckets) {
+      if (oldBucket.resetAt < now) relayRateBuckets.delete(oldKey);
+    }
+  }
+  return bucket.count <= 120;
+}
+
+function devicePollAllowed(deviceId) {
+  const now = Date.now();
+  const bucket = devicePollBuckets.get(deviceId) || { count: 0, resetAt: now + 60_000 };
+  if (now >= bucket.resetAt) {
+    bucket.count = 0;
+    bucket.resetAt = now + 60_000;
+  }
+  bucket.count += 1;
+  devicePollBuckets.set(deviceId, bucket);
+  if (devicePollBuckets.size > 5000) {
+    for (const [id, value] of devicePollBuckets) {
+      if (value.resetAt < now) devicePollBuckets.delete(id);
+    }
+  }
+  return bucket.count <= 100;
+}
+
+function dispatchDeviceCommand(deviceId, command) {
+  if (!deviceId || !command || !Number.isSafeInteger(Number(command.id))) return 0;
+  const history = (deviceCommandHistory.get(deviceId) || [])
+    .filter((entry) => Date.now() - entry.createdAt < 30_000);
+  history.push({ command, createdAt: Date.now() });
+  if (history.length > 32) history.splice(0, history.length - 32);
+  deviceCommandHistory.set(deviceId, history);
+  const device = devices.get(deviceId);
+  if (!device) return 0;
+  for (const response of device.res) writeSse(response, room(command));
+  return device.res.size;
+}
+
+function playSessionAliasKey(base, deviceId, clientPlaySessionId) {
+  return `${new URL(base).origin}\n${deviceId}\n${clientPlaySessionId}`;
+}
+
+function rememberHlsPlaySession(base, deviceId, clientPlaySessionId, playlist) {
+  const serverPlaySessionId = /[?&]PlaySessionId=([^&\s"'#]+)/i.exec(playlist)?.[1];
+  if (!clientPlaySessionId || !serverPlaySessionId) return;
+  const key = playSessionAliasKey(base, deviceId, clientPlaySessionId);
+  const now = Date.now();
+  for (const [storedKey, value] of hlsPlaySessionAliases) {
+    if (value.expiresAt <= now) hlsPlaySessionAliases.delete(storedKey);
+  }
+  while (hlsPlaySessionAliases.size >= 512) {
+    hlsPlaySessionAliases.delete(hlsPlaySessionAliases.keys().next().value);
+  }
+  hlsPlaySessionAliases.set(key, {
+    playSessionId: new URLSearchParams(`id=${serverPlaySessionId}`).get("id") || serverPlaySessionId,
+    expiresAt: now + 60 * 60 * 1000,
+  });
+}
+
+function takeHlsPlaySessionAlias(base, deviceId, clientPlaySessionId) {
+  const key = playSessionAliasKey(base, deviceId, clientPlaySessionId);
+  const alias = hlsPlaySessionAliases.get(key);
+  hlsPlaySessionAliases.delete(key);
+  return alias && alias.expiresAt > Date.now() ? alias.playSessionId : "";
+}
 
 function savePlaybackState(deviceId, state) {
   playbackState.set(deviceId, { ...state, updatedAt: Date.now() });
@@ -47,6 +165,7 @@ function restorePartyTimeline(snapshot) {
 }
 
 const freshWaiters = new Map();
+const MAX_TRANSFER_QUEUE_IDS = 25000;
 
 // Asks the playing device for its exact position, only when a transfer is requested.
 function requestFreshState(deviceId, ms = 1200) {
@@ -63,7 +182,7 @@ function requestFreshState(deviceId, ms = 1200) {
       resolve(true);
     });
     const command = { type: "REPORT", id: seq++, to: deviceId };
-    for (const sock of device.res) writeSse(sock, room(command));
+    dispatchDeviceCommand(deviceId, command);
   });
 }
 
@@ -82,7 +201,7 @@ function targetMediaUrl(raw, target) {
   if (!raw || !target?.origin) return raw;
   try {
     const url = new URL(raw, target.origin);
-    if (url.pathname !== "/api/jf") return raw;
+    if (url.pathname !== "/api/jf" && !url.pathname.startsWith("/api/jf/")) return raw;
     return `${target.origin}${url.pathname}${url.search}${url.hash}`;
   } catch {
     return raw;
@@ -92,8 +211,15 @@ function targetMediaUrl(raw, target) {
 function playbackSnapshot(body, fallbackTrackId = "") {
   const trackId = String(body.trackId || fallbackTrackId || "");
   const mediaUrl = String(body.mediaUrl || "");
+  // Keep the 200 entries around the current song, not the first 200 of a long queue.
+  const around = (list, matches) => {
+    if (list.length <= 200) return list;
+    const at = Math.max(0, list.findIndex(matches));
+    const start = Math.max(0, Math.min(at - 20, list.length - 200));
+    return list.slice(start, start + 200);
+  };
   const mediaQueue = Array.isArray(body.mediaQueue)
-    ? body.mediaQueue.slice(0, 200)
+    ? around(body.mediaQueue, (item) => item?.id === trackId)
       .filter((item) => item && typeof item.id === "string" && typeof item.url === "string")
       .map((item) => ({
         id: item.id,
@@ -114,6 +240,14 @@ function playbackSnapshot(body, fallbackTrackId = "") {
       cover: String(body.cover || ""),
     });
   }
+  const queue = Array.isArray(body.queue)
+    ? body.queue.slice(0, MAX_TRANSFER_QUEUE_IDS).map((id) => String(id).slice(0, 128)).filter(Boolean)
+    : [];
+  if (trackId && !queue.includes(trackId)) {
+    if (queue.length >= MAX_TRANSFER_QUEUE_IDS) queue[queue.length - 1] = trackId;
+    else queue.push(trackId);
+  }
+  const repeat = ["off", "all", "one"].includes(String(body.repeat)) ? String(body.repeat) : "off";
   return {
     trackId,
     mediaUrl,
@@ -126,8 +260,11 @@ function playbackSnapshot(body, fallbackTrackId = "") {
     volume: typeof body.volume === "number" && Number.isFinite(body.volume)
       ? Math.max(0, Math.min(1, body.volume))
       : undefined,
-    queue: Array.isArray(body.queue) ? body.queue.slice(0, 200).map(String) : [trackId],
+    queue,
     mediaQueue,
+    shuffle: body.shuffle === true,
+    repeat,
+    shouldPlay: body.shouldPlay !== false,
   };
 }
 
@@ -160,11 +297,36 @@ function setTransferState(transferId, status, details = {}) {
 
 function stopDevice(deviceId, transferId = "") {
   const device = devices.get(deviceId);
-  if (!device || (party.on && !transferId)) return;
+  if (!device || (party.on && !transferId)) return null;
   const stop = { type: "STOP", id: seq++, to: deviceId, transferId };
-  for (const sock of device.res) writeSse(sock, room(stop));
+  const deliveredConnections = dispatchDeviceCommand(deviceId, stop);
   const state = playbackState.get(deviceId);
   if (state) savePlaybackState(deviceId, { ...currentPlaybackState(deviceId), playing: false });
+  return { commandId: stop.id, deliveredConnections, command: stop };
+}
+
+function supersedePendingTransfers(sourceId, targetId, newTransferId) {
+  if (!sourceId || !targetId) return;
+  for (const [transferId, pending] of pendingTransfers) {
+    if (
+      transferId === newTransferId ||
+      !(
+        (pending.sourceId === sourceId && pending.targetId === targetId) ||
+        (pending.sourceId === targetId && pending.targetId === sourceId)
+      )
+    ) {
+      continue;
+    }
+    clearTimeout(pending.timer);
+    pendingTransfers.delete(transferId);
+    setTransferState(transferId, "superseded", {
+      sourceId: pending.sourceId,
+      targetId: pending.targetId,
+      trackId: pending.sourceTrackId,
+      error: "Superseded by a newer transfer.",
+      supersededBy: newTransferId,
+    });
+  }
 }
 
 function restoreTransferSource(transferId, reason) {
@@ -181,6 +343,30 @@ function restoreTransferSource(transferId, reason) {
     activeId = pending.sourceId;
     activeTrackId = pending.sourceTrackId;
     savePlaybackState(pending.sourceId, pending.sourceState);
+    if (pending.sourceState.playing) {
+      const source = devices.get(pending.sourceId);
+      if (source?.res.size) {
+        const resume = {
+          type: "CONTROL",
+          id: seq++,
+          to: pending.sourceId,
+          action: "PLAY",
+          transferId,
+        };
+        dispatchDeviceCommand(pending.sourceId, resume);
+        recordDiagnostic("transfer-source-resume-requested", {
+          transferId,
+          sourceId: pending.sourceId,
+          trackId: pending.sourceTrackId,
+          position: pending.sourceState.position,
+        });
+      } else {
+        savePlaybackState(pending.sourceId, {
+          ...pending.sourceState,
+          playing: false,
+        });
+      }
+    }
   } else {
     activeId = "";
     activeTrackId = "";
@@ -197,7 +383,7 @@ function restoreTransferSource(transferId, reason) {
 function cors(res) {
   res.setHeader("Access-Control-Allow-Origin", "*");
   res.setHeader("Access-Control-Allow-Headers", "Content-Type");
-  res.setHeader("Access-Control-Allow-Methods", "GET, POST, OPTIONS");
+  res.setHeader("Access-Control-Allow-Methods", "GET, POST, DELETE, OPTIONS");
 }
 
 function sendJson(res, code, body) {
@@ -221,9 +407,11 @@ function readBody(req) {
   });
 }
 
-function authHeaders(token, deviceId) {
+function authHeaders(token, deviceId, deviceName = "Petrify") {
   const tokenPart = token ? `, Token="${token}"` : "";
-  const scheme = `MediaBrowser Client="Petrify", Device="Petrify", DeviceId="${deviceId}", Version="1.0.0"${tokenPart}`;
+  const safeDeviceId = String(deviceId).replace(/[^\w.-]/g, "").slice(0, 64) || "petrify";
+  const safeDeviceName = String(deviceName).replace(/["\\\r\n]/g, "").slice(0, 96) || "Petrify";
+  const scheme = `MediaBrowser Client="Petrify", Device="${safeDeviceName}", DeviceId="${safeDeviceId}", Version="1.0.0"${tokenPart}`;
   const headers = {
     Authorization: scheme,
     "X-Emby-Authorization": scheme,
@@ -234,13 +422,18 @@ function authHeaders(token, deviceId) {
 
 async function jf(base, path, token, deviceId, init = {}) {
   const headers = { ...authHeaders(token, deviceId), ...(init.headers || {}) };
-  const res = await fetch(`${base}${path}`, { ...init, headers });
-  return res;
+  const direct = await fastOrigin(new URL(base));
+  try {
+    return await fetch(`${direct || base}${path}`, { ...init, headers, signal: init.signal || AbortSignal.timeout(20_000) });
+  } catch (error) {
+    fastOrigins.delete(cleanBase(base));
+    throw error;
+  }
 }
 
 function cleanBase(raw) {
   const url = new URL(String(raw || "").trim());
-  if (url.protocol !== "http:" && url.protocol !== "https:") throw new Error("Use an http or https address.");
+  if (!["http:", "https:"].includes(url.protocol) || url.username || url.password) throw new Error("Use an http or https address without credentials.");
   return url.toString().replace(/\/$/, "");
 }
 
@@ -251,10 +444,10 @@ function absolute(req, pathAndQuery) {
   return `${protocol}://${host}${pathAndQuery}`;
 }
 
-function mediaUrl(req, base, token, deviceId, path) {
+function mediaUrl(req, base, token, deviceId, path, deviceName = "Petrify") {
   return absolute(
     req,
-    `/api/jf?base=${encodeURIComponent(base)}&token=${encodeURIComponent(token)}&device=${encodeURIComponent(deviceId)}&path=${encodeURIComponent(path)}`,
+    `/api/jf?base=${encodeURIComponent(base)}&token=${encodeURIComponent(token)}&device=${encodeURIComponent(deviceId)}&deviceName=${encodeURIComponent(deviceName)}&path=${encodeURIComponent(path)}`,
   );
 }
 
@@ -286,7 +479,8 @@ async function login(body, req) {
     if (!token) return { ok: false, error: "Jellyfin did not return a token." };
   } else {
     const me = await jf(base, "/Users/Me", token, deviceId, { signal: AbortSignal.timeout(12_000) });
-    if (me.ok) userId = (await me.json()).Id || "";
+    if (!me.ok) return { ok: false, error: `Sign-in was refused (${me.status}).` };
+    userId = (await me.json()).Id || "";
   }
   if (body.fast === true) {
     return {
@@ -331,6 +525,9 @@ async function login(body, req) {
     const id = String(item.Id || "");
     const albumId = String(item.AlbumId || "");
     const artists = Array.isArray(item.Artists) ? item.Artists.map(String) : [];
+    const mediaSource = item.MediaSources?.[0]?.Id
+      ? `&MediaSourceId=${encodeURIComponent(String(item.MediaSources[0].Id))}`
+      : "";
     return {
       id,
       title: String(item.Name || "Untitled"),
@@ -343,7 +540,7 @@ async function login(body, req) {
         base,
         token,
         deviceId,
-        `/Audio/${id}/universal?Container=mp3&AudioCodec=mp3&TranscodingContainer=mp3&MaxStreamingBitrate=256000&TranscodingProtocol=http`,
+        `/Audio/${id}/universal?Container=mp3&AudioCodec=mp3&TranscodingContainer=mp3&MaxStreamingBitrate=256000&TranscodingProtocol=http${mediaSource}`,
       ),
       secs: Number(item.RunTimeTicks || 0) / 10_000_000 || 0,
       replayGainTrackGainDb: Number.parseFloat(String(item.ReplayGainTrackGain || "")) || 0,
@@ -461,6 +658,7 @@ function room(command = null) {
 
 function writeSse(res, data) {
   res.write(`data: ${JSON.stringify(data)}\n\n`);
+  res.flush?.();
 }
 
 function broadcast(data, only) {
@@ -485,7 +683,7 @@ function broadcast(data, only) {
 // (PARTY_LEAD_MS) so all members can buffer, park on that exact frame, and start together.
 // Clients map server time to their own clock with an NTP-style offset (GET /v1/time):
 //   local play time = anchorAt - clockOffset,  where clockOffset = serverClock - localClock.
-const RELAY_VERSION = "1.2.8";
+const RELAY_VERSION = "1.2.9";
 const PARTY_LEAD_MS = Math.max(300, Number(process.env.PETRIFY_PARTY_LEAD_MS || 1000));
 // A new track needs a fresh stream on every member, so track changes get a longer runway.
 const PARTY_TRACK_LEAD_MS = Math.max(800, Number(process.env.PETRIFY_PARTY_TRACK_LEAD_MS || 2200));
@@ -721,7 +919,8 @@ function cleanMediaQueue(raw) {
     if (!item.id) return false;
     try {
       const url = new URL(item.url, "http://petrify.invalid");
-      return url.pathname === "/api/jf" && ["http:", "https:"].includes(url.protocol) && !url.username && !url.password;
+      return (url.pathname === "/api/jf" || url.pathname.startsWith("/api/jf/")) &&
+        ["http:", "https:"].includes(url.protocol) && !url.username && !url.password;
     } catch {
       return false;
     }
@@ -1208,13 +1407,26 @@ function partyAction(body, zoneAuthorized = false) {
 }
 
 function playOn(target, body) {
-  const sourceId = activeId;
   const transferId = String(body.transferId || "");
-  const sourceTrackId = activeTrackId;
-  const sourceState = currentPlaybackState(sourceId) || { playing: false, position: 0, duration: 0 };
+  const pendingForTarget = transferId && activeId === target
+    ? [...pendingTransfers.entries()].find(([pendingId, pending]) =>
+      pendingId !== transferId && pending.targetId === target && pending.sourceId)
+    : null;
+  const sourceId = pendingForTarget?.[1].sourceId || activeId;
+  const sourceTrackId = pendingForTarget?.[1].sourceTrackId || activeTrackId;
+  let sourceState = pendingForTarget?.[1].sourceState ||
+    currentPlaybackState(sourceId) || { playing: false, position: 0, duration: 0 };
   const targetDevice = devices.get(target);
   if (activeId && activeId !== target && !transferId) stopDevice(activeId);
   const snapshot = playbackSnapshot(body, activeTrackId);
+  if (transferId) {
+    sourceState = {
+      ...sourceState,
+      playing: snapshot.shouldPlay,
+      position: snapshot.position,
+      duration: snapshot.duration,
+    };
+  }
   const command = {
     type: "PLAY",
     id: seq++,
@@ -1226,15 +1438,21 @@ function playOn(target, body) {
     album: snapshot.album,
     cover: snapshot.cover,
     position: snapshot.position,
+    duration: snapshot.duration,
     queue: snapshot.queue,
     mediaQueue: snapshot.mediaQueue.map((item) => ({ ...item, url: targetMediaUrl(item.url, targetDevice) })),
+    shuffle: snapshot.shuffle,
+    repeat: snapshot.repeat,
+    shouldPlay: snapshot.shouldPlay,
     transferId,
+    sentAt: Date.now(),
   };
   if (typeof body.volume === "number" && Number.isFinite(body.volume)) {
     command.volume = Math.max(0, Math.min(1, body.volume));
   }
   const previousPending = transferId ? pendingTransfers.get(transferId) : null;
   if (previousPending) clearTimeout(previousPending.timer);
+  if (transferId) supersedePendingTransfers(sourceId, target, transferId);
   activeId = target;
   activeTrackId = command.trackId;
   playbackSnapshots.set(target, snapshot);
@@ -1243,10 +1461,47 @@ function playOn(target, body) {
     position: command.position,
     duration: Number(body.duration) || 0,
   });
-  const bucket = devices.get(target);
-  if (bucket) for (const sock of bucket.res) writeSse(sock, room(command));
-  broadcast(room(null));
   if (transferId) {
+    const pending = {
+      sourceId,
+      sourceTrackId,
+      sourceState,
+      targetId: target,
+      command,
+      sourceStopCommand: null,
+      timer: setTimeout(
+        () => restoreTransferSource(transferId, "Destination did not confirm playback in time."),
+        TRANSFER_ACK_TIMEOUT_MS,
+      ),
+    };
+    pending.timer.unref?.();
+    pendingTransfers.set(transferId, pending);
+    if (snapshot.shouldPlay && sourceId && sourceId !== target) {
+      const stop = stopDevice(sourceId, transferId);
+      pending.sourceStopCommand = stop?.command ?? null;
+      recordDiagnostic("transfer-source-stop-dispatched", {
+        transferId,
+        sourceId,
+        targetId: target,
+        trackId: sourceTrackId,
+        commandId: stop?.commandId ?? null,
+        deliveredConnections: stop?.deliveredConnections ?? 0,
+      });
+      recordDiagnostic("transfer-source-paused", {
+        transferId,
+        sourceId,
+        targetId: target,
+        trackId: sourceTrackId,
+        position: sourceState.position,
+      });
+    } else {
+      recordDiagnostic("transfer-source-stop-skipped", {
+        transferId,
+        sourceId,
+        targetId: target,
+        reason: snapshot.shouldPlay ? "source-and-target-match" : "source-not-playing",
+      });
+    }
     setTransferState(transferId, "target-command-sent", {
       sourceId,
       targetId: target,
@@ -1254,25 +1509,21 @@ function playOn(target, body) {
       position: command.position,
       commandId: command.id,
     });
-    const pending = {
-      sourceId,
-      sourceTrackId,
-      sourceState,
-      targetId: target,
-      timer: setTimeout(() => restoreTransferSource(transferId, "Destination did not confirm playback in time."), 60_000),
-    };
-    pending.timer.unref?.();
-    pendingTransfers.set(transferId, pending);
   }
+  dispatchDeviceCommand(target, command);
+  broadcast(room(null));
 }
 
-async function resolveUserId(root, token, deviceId) {
+async function resolveUserId(root, token, deviceId, deviceName) {
   const cached = userByToken.get(token);
   if (cached) return cached;
   for (const path of ["/Users/Me", "/Users"]) {
-    const headers = path === "/Users" ? {} : authHeaders(token, deviceId);
+    const headers = path === "/Users" ? {} : authHeaders(token, deviceId, deviceName);
     const url = new URL(path, root);
-    if (path === "/Users") url.searchParams.set("api_key", token);
+    if (path === "/Users") {
+      url.searchParams.set("ApiKey", token);
+      url.searchParams.set("api_key", token);
+    }
     const res = await fetch(url, { headers });
     if (!res.ok) continue;
     const body = await res.json();
@@ -1285,19 +1536,25 @@ async function resolveUserId(root, token, deviceId) {
   return "";
 }
 
-async function pull(url, token, deviceId, mode, range) {
+async function pull(url, token, deviceId, deviceName, mode, range, method = "GET") {
   const next = new URL(url);
-  const headers = mode === "header" ? authHeaders(token, deviceId) : {};
+  const headers = mode === "header" ? authHeaders(token, deviceId, deviceName) : {};
   if (range) headers.Range = range;
-  if (mode === "key") next.searchParams.set("api_key", token);
-  let upstream = await fetch(next, { headers, redirect: "manual" });
+  if (mode === "key") {
+    next.searchParams.set("ApiKey", token);
+    next.searchParams.set("api_key", token);
+  }
+  let upstream = await fetch(next, { method, headers, redirect: "manual" });
   for (let hop = 0; hop < 3 && upstream.status >= 300 && upstream.status < 400; hop++) {
     const loc = upstream.headers.get("location");
     if (!loc) break;
     const hopUrl = new URL(loc, next);
     if (hopUrl.origin !== next.origin) break;
-    if (mode === "key" && token) hopUrl.searchParams.set("api_key", token);
-    upstream = await fetch(hopUrl, { headers, redirect: "manual" });
+    if (mode === "key" && token) {
+      hopUrl.searchParams.set("ApiKey", token);
+      hopUrl.searchParams.set("api_key", token);
+    }
+    upstream = await fetch(hopUrl, { method, headers, redirect: "manual" });
   }
   return upstream;
 }
@@ -1306,6 +1563,12 @@ async function pull(url, token, deviceId, mode, range) {
 // URL hairpins through the router/proxy and costs seconds per request. Find a direct
 // address that answers with the same server Id and use it for proxied requests.
 const fastOrigins = new Map();
+const configuredJellyfinRoutes = JSON.parse(process.env.PETRIFY_JELLYFIN_ROUTES || "[]");
+if (!Array.isArray(configuredJellyfinRoutes) || configuredJellyfinRoutes.some(route =>
+  !route || typeof route.publicUrl !== "string" || typeof route.upstream !== "string" || typeof route.serverId !== "string" || !route.serverId ||
+  !/^https?:$/.test(new URL(route.publicUrl).protocol) || !/^https?:$/.test(new URL(route.upstream).protocol))) {
+  throw new Error("PETRIFY_JELLYFIN_ROUTES must be a JSON array of {publicUrl, upstream, serverId}.");
+}
 
 async function jellyfinInfo(origin, ms) {
   try {
@@ -1319,8 +1582,11 @@ async function jellyfinInfo(origin, ms) {
 }
 
 async function probeFastOrigin(origin) {
-  const remote = await jellyfinInfo(origin, 10000);
-  if (!remote) return null;
+  const configured = configuredJellyfinRoutes.find(route => cleanBase(route.publicUrl) === cleanBase(origin));
+  const remote = await jellyfinInfo(origin, 3000);
+  if (configured && remote && configured.serverId !== remote.Id) throw new Error("Configured Jellyfin route does not match the public server identity.");
+  const expectedId = remote?.Id || configured?.serverId;
+  if (!expectedId) return null;
   const candidates = new Set(
     String(process.env.PETRIFY_LOCAL_JELLYFIN || "http://127.0.0.1:8096,http://localhost:8096")
       .split(",")
@@ -1328,31 +1594,34 @@ async function probeFastOrigin(origin) {
       .filter(Boolean),
   );
   try {
-    if (remote.LocalAddress) candidates.add(new URL(remote.LocalAddress).origin);
+    if (remote?.LocalAddress) candidates.add(cleanBase(remote.LocalAddress));
   } catch {
     /* no usable LocalAddress */
   }
+  if (configured) candidates.add(cleanBase(configured.upstream));
   candidates.delete(origin);
   for (const candidate of candidates) {
     const local = await jellyfinInfo(candidate, 1500);
-    if (local && local.Id === remote.Id) return candidate;
+    if (local && local.Id === expectedId) return candidate;
   }
   return null;
 }
 
 async function fastOrigin(root) {
-  const key = root.origin;
+  const key = cleanBase(root.toString());
   let entry = fastOrigins.get(key);
   if (!entry || Date.now() - entry.at > 10 * 60 * 1000) {
-    entry = { at: Date.now(), pending: probeFastOrigin(key).catch(() => null) };
+    entry = { at: Date.now(), pending: probeFastOrigin(key) };
     fastOrigins.set(key, entry);
   }
   return entry.pending;
 }
 
 async function proxyJellyfin(req, res, incoming) {
+  res.setHeader("Access-Control-Allow-Origin", "*");
   const base = incoming.searchParams.get("base") || "";
   const device = incoming.searchParams.get("device") || "petrify";
+  const deviceName = incoming.searchParams.get("deviceName") || "Petrify";
   const token = incoming.searchParams.get("token") || "";
   const path = incoming.searchParams.get("path") || "";
   let target;
@@ -1363,7 +1632,7 @@ async function proxyJellyfin(req, res, incoming) {
       res.end("Bad base");
       return;
     }
-    if (!path.startsWith("/") || path.startsWith("//") || !ALLOWED.some((p) => path.startsWith(p))) {
+    if (!path.startsWith("/") || path.startsWith("//")) {
       res.writeHead(400);
       res.end("Path not allowed");
       return;
@@ -1379,28 +1648,168 @@ async function proxyJellyfin(req, res, incoming) {
     res.end("Bad request");
     return;
   }
+  const rawFileSize = incoming.searchParams.get("petrifySize") || target.searchParams.get("petrifySize") || "";
+  const fileSizeHint = /^\d+$/.test(rawFileSize) ? Number(rawFileSize) : 0;
+  target.searchParams.delete("petrifySize");
+  const isEncodingCleanup = req.method === "DELETE" &&
+    target.pathname === "/Videos/ActiveEncodings" &&
+    Boolean(target.searchParams.get("deviceId")) &&
+    Boolean(target.searchParams.get("playSessionId"));
+  if (req.method !== "GET" && !isEncodingCleanup) {
+    res.setHeader("Allow", "GET, DELETE");
+    res.writeHead(405);
+    res.end("Method not allowed");
+    return;
+  }
+  if (req.method === "GET" && !ALLOWED.some((prefix) => target.pathname.startsWith(prefix))) {
+    res.writeHead(400);
+    res.end("Path not allowed");
+    return;
+  }
   const direct = await fastOrigin(new URL(base));
   if (direct) target = new URL(target.pathname + target.search, direct);
+  if (isEncodingCleanup) {
+    const clientPlaySessionId = target.searchParams.get("playSessionId") || "";
+    const serverPlaySessionId = takeHlsPlaySessionAlias(base, device, clientPlaySessionId);
+    if (serverPlaySessionId) target.searchParams.set("playSessionId", serverPlaySessionId);
+    let upstream = token
+      ? await pull(target, token, device, deviceName, "header", null, "DELETE")
+      : await fetch(target, { method: "DELETE", redirect: "manual" });
+    if (token && upstream.status === 401) {
+      upstream = await pull(target, token, device, deviceName, "key", null, "DELETE");
+    }
+    if ([204, 404, 405, 406].includes(upstream.status)) {
+      res.writeHead(204, { "Cache-Control": "no-store" });
+      res.end();
+      return;
+    }
+    res.writeHead(upstream.status, { "Cache-Control": "no-store" });
+    if (upstream.body) {
+      const reader = upstream.body.getReader();
+      while (true) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        res.write(value);
+      }
+    }
+    res.end();
+    return;
+  }
   if (token && path.startsWith("/Audio/") && !target.searchParams.has("UserId")) {
-    const userId = await resolveUserId(target, token, device);
+    const userId = await resolveUserId(target, token, device, deviceName);
     if (userId) target.searchParams.set("UserId", userId);
   }
-  const range = req.headers.range;
+  const isAudio = path.startsWith("/Audio/");
+  const isHls = isAudio && (
+    target.pathname.endsWith(".m3u8") ||
+    target.searchParams.get("TranscodingProtocol")?.toLowerCase() === "hls"
+  );
+  const isUniversalAudio = isAudio && /\/universal(?:\?|$)/i.test(path);
+  const range = isAudio && !isHls ? req.headers.range : null;
+  let requestTarget = target;
   let upstream = token
-    ? await pull(target, token, device, "header", range)
-    : await fetch(target, { headers: range ? { Range: range } : {}, redirect: "follow" });
-  if (token && upstream.status === 401) upstream = await pull(target, token, device, "key", range);
+    ? await pull(requestTarget, token, device, deviceName, "header", range)
+    : await fetch(requestTarget, { headers: range ? { Range: range } : {}, redirect: "follow" });
+  const trackId = /^\/Audio\/([^/?]+)/i.exec(path)?.[1] || "";
+  if (token && trackId && isHls && !target.pathname.toLowerCase().endsWith("/universal") &&
+      (upstream.status === 404 || upstream.status === 415)) {
+    const universal = new URL(`/Audio/${trackId}/universal`, target.origin);
+    universal.search = target.search;
+    if (!universal.searchParams.has("Container")) {
+      universal.searchParams.set("Container", "mp3,aac,m4a,flac,ogg,opus");
+    }
+    universal.searchParams.set("AudioCodec", "aac");
+    universal.searchParams.set("TranscodingContainer", "ts");
+    universal.searchParams.set("SegmentContainer", "ts");
+    universal.searchParams.set("TranscodingProtocol", "hls");
+    universal.searchParams.set("AudioChannels", "2");
+    universal.searchParams.set("AudioSampleRate", "44100");
+    universal.searchParams.set("MaxAudioChannels", "2");
+    universal.searchParams.set("TranscodingAudioChannels", "2");
+    universal.searchParams.set("MaxAudioSampleRate", "44100");
+    requestTarget = universal;
+    upstream = await pull(requestTarget, token, device, deviceName, "header", null);
+  }
+  if (token && upstream.status === 401) upstream = await pull(requestTarget, token, device, deviceName, "key", range);
+  if (isAudio) {
+    recordDiagnostic("jellyfin-stream-response", {
+      deviceId: device,
+      trackId,
+      rangeRequested: req.headers.range || "",
+      rangeForwarded: Boolean(range),
+      universal: isUniversalAudio,
+      upstreamStatus: upstream.status,
+      upstreamContentRange: upstream.headers.get("content-range") || "",
+      upstreamAcceptRanges: upstream.headers.get("accept-ranges") || "",
+      contentLength: upstream.headers.get("content-length") || "",
+    });
+  }
   const headers = { "Access-Control-Allow-Origin": "*" };
   const type = upstream.headers.get("content-type");
   if (type) headers["Content-Type"] = type;
+  const isHlsPlaylist = isAudio && (
+    /\.m3u8(?:$|\?)/i.test(path) ||
+    /(?:application|audio|video)\/(?:vnd\.apple\.mpegurl|x-mpegurl|mpegurl)/i.test(type || "")
+  );
+  if (isHlsPlaylist && upstream.ok) {
+    const playlist = await upstream.text();
+    if (isUniversalAudio) {
+      rememberHlsPlaySession(
+        base,
+        device,
+        target.searchParams.get("PlaySessionId") || "",
+        playlist,
+      );
+    }
+    const playlistUrl = new URL(upstream.url || target.href);
+    const allowedOrigins = new Set([new URL(base).origin, target.origin]);
+    const rewriteUri = (raw) => {
+      try {
+        const resolved = new URL(raw, playlistUrl);
+        if (!allowedOrigins.has(resolved.origin)) return raw;
+        return mediaUrl(req, base, token, device, `${resolved.pathname}${resolved.search}`, deviceName);
+      } catch {
+        return raw;
+      }
+    };
+    const rewritten = playlist.split(/\r?\n/).map((line) => {
+      if (!line) return line;
+      if (line.startsWith("#")) {
+        return line.replace(/URI="([^"]+)"/g, (_match, uri) => `URI="${rewriteUri(uri)}"`);
+      }
+      return rewriteUri(line);
+    }).join("\n");
+    headers["Content-Length"] = String(Buffer.byteLength(rewritten));
+    headers["Cache-Control"] = "no-store";
+    res.writeHead(upstream.status, headers);
+    res.end(rewritten);
+    return;
+  }
   const len = upstream.headers.get("content-length");
   if (len) headers["Content-Length"] = len;
   const contentRange = upstream.headers.get("content-range");
-  if (contentRange) headers["Content-Range"] = contentRange;
+  let responseStatus = upstream.status;
+  if (contentRange) {
+    headers["Content-Range"] = contentRange;
+  } else if (responseStatus === 206 && target.pathname.endsWith("/stream") &&
+      [...target.searchParams].some(([name, value]) => name.toLowerCase() === "static" && value.toLowerCase() === "true")) {
+    const rawLength = upstream.headers.get("content-length") || "";
+    const length = /^\d+$/.test(rawLength) ? Number(rawLength) : 0;
+    const repaired = missingContentRange(range, fileSizeHint, length);
+    if (!repaired) {
+      await upstream.body?.cancel();
+      res.writeHead(502, { "Cache-Control": "no-store" });
+      res.end("Jellyfin omitted a valid Content-Range for Direct Play.");
+      return;
+    }
+    responseStatus = repaired.status;
+    if (repaired.contentRange) headers["Content-Range"] = repaired.contentRange;
+    headers["Accept-Ranges"] = "bytes";
+  }
   const acceptRanges = upstream.headers.get("accept-ranges");
   if (acceptRanges) headers["Accept-Ranges"] = acceptRanges;
-  headers["Cache-Control"] = path.startsWith("/Audio/") ? "no-store" : "public, max-age=2592000";
-  res.writeHead(upstream.status, headers);
+  headers["Cache-Control"] = /\/Images\//.test(path) ? "private, max-age=2592000" : "no-store";
+  res.writeHead(responseStatus, headers);
   if (upstream.body) {
     const reader = upstream.body.getReader();
     while (true) {
@@ -1418,6 +1827,36 @@ async function onPost(req, res, url) {
     body = await readBody(req);
   } catch {
     sendJson(res, 400, { ok: false, error: "Bad JSON" });
+    return;
+  }
+  if (url.pathname === "/v1/party" || url.pathname.startsWith("/v1/party/") ||
+      url.pathname === "/api/connect-live" || url.pathname === "/v1/connect") {
+    if (!relayEntitled(req)) {
+      sendJson(res, 402, { ok: false, error: "A Petrify Pro entitlement is required for Relay or Party access." });
+      return;
+    }
+    if (!relayRateAllowed(req)) {
+      sendJson(res, 429, { ok: false, error: "Too many relay requests. Try again later." });
+      return;
+    }
+  }
+  if (url.pathname === "/api/music") {
+    cors(res);
+    let host;
+    try {
+      host = cleanBase(body.host);
+    } catch {
+      sendJson(res, 400, { error: "Invalid Jellyfin address" });
+      return;
+    }
+    try {
+      const upstream = await jellyfinMusicRequest({ ...body, host: (await fastOrigin(new URL(host))) || host });
+      res.writeHead(upstream.status, { "Content-Type": upstream.headers.get("content-type") || "application/json", "Cache-Control": "no-store" });
+      res.end(Buffer.from(await upstream.arrayBuffer()));
+    } catch (error) {
+      console.error("Jellyfin music request failed.", error);
+      sendJson(res, 502, { error: "Could not reach Jellyfin for the music scan." });
+    }
     return;
   }
   if (url.pathname === "/v1/login") {
@@ -1579,13 +2018,21 @@ async function onPost(req, res, url) {
     }
     const details = body.details && typeof body.details === "object" ? body.details : {};
     const safeDetails = {};
-    for (const key of ["transferId", "trackId", "targetId", "sourceId", "commandId", "position", "duration", "elapsedMs", "status", "method", "path", "httpStatus", "error"]) {
+    for (const key of ["transferId", "trackId", "targetId", "sourceId", "commandId", "position", "duration", "elapsedMs", "elapsedSource", "elapsedSinceRequestMs", "elapsedSinceItemCreatedMs", "elapsedSinceReadyMs", "elapsedSinceRelayCommandMs", "deliveryDelayMs", "deliveryDelaySource", "nativeToWebViewDelayMs", "serverSentAt", "receivedAtMs", "sentAtMs", "streamStartPosition", "targetPosition", "graceRemainingMs", "tier", "adaptive", "queueBytes", "queueCount", "requestedTrackId", "activeTrackId", "status", "transport", "reason", "method", "path", "httpStatus", "error", "playing", "buffering", "playerStatus", "itemStatus", "waitReason", "rate", "bufferEmpty", "likelyToKeepUp", "stallCount", "bytesTransferred", "mediaRequests", "previousPosition", "currentPosition", "requestedPosition", "userInitiated", "callStack", "requestedStreamURL", "lockedStreamURL", "preferredPeakBitRate", "adaptiveTargetBitrate", "indicatedBitrate", "observedBitrate", "observedMaxBitrate", "indicatedAverageBitrate", "indicatedPeakBitrate", "errorDomain", "errorCode", "errorLogStatus", "errorLogDomain", "errorLogURL", "errorLogComment", "accessLogURL", "preferredForwardBufferDuration", "url", "rangeRequested", "rangeForwarded", "upstreamStatus", "upstreamContentRange", "upstreamAcceptRanges", "contentLength", "universal"]) {
       if (details[key] !== undefined) safeDetails[key] = String(details[key]).slice(0, 240);
     }
     if (safeDetails.error) {
       safeDetails.error = safeDetails.error
         .replace(/https?:\/\/\S+/gi, "[url]")
         .replace(/([?&](?:token|api_key|apikey|password)=)[^&\s]*/gi, "$1[redacted]");
+    }
+    for (const key of ["url", "accessLogURL", "errorLogURL", "errorLogComment"]) {
+      if (safeDetails[key]) {
+        safeDetails[key] = safeDetails[key]
+          .replace(/(https?:\/\/)[^/@\s]+@/gi, "$1[redacted]@")
+          .replace(/([?&](?:access_token|refresh_token|token|api[_-]?key|apikey|password|passwd|secret|authorization|cookie|auth)=)[^&\s]*/gi, "$1[redacted]")
+          .replace(/\bBearer\s+[A-Za-z0-9._~+/-]+=*/gi, "Bearer [redacted]");
+      }
     }
     recordDiagnostic(event, { deviceId, ...safeDetails });
     sendJson(res, 200, { ok: true });
@@ -1600,7 +2047,7 @@ async function onPost(req, res, url) {
         sendJson(res, 409, { ok: false, error: "Transfer acknowledgement does not match a pending destination." });
         return;
       }
-      if (state.status === "completed" || state.status === "failed") {
+      if (state.status === "completed" || state.status === "failed" || state.status === "superseded") {
         sendJson(res, 200, { ok: true, transfer: state });
         return;
       }
@@ -1652,7 +2099,7 @@ async function onPost(req, res, url) {
         const previous = devices.get(activeId);
         if (previous) {
           const stop = { type: "STOP", id: seq++, to: activeId };
-          for (const sock of previous.res) writeSse(sock, room(stop));
+          dispatchDeviceCommand(activeId, stop);
         }
       }
       activeId = id;
@@ -1684,7 +2131,7 @@ async function onPost(req, res, url) {
         action,
         value: Number.isFinite(Number(body.value)) ? Number(body.value) : undefined,
       };
-      for (const sock of active.res) writeSse(sock, room(command));
+      dispatchDeviceCommand(activeId, command);
       recordDiagnostic("playback-control-dispatched", {
         deviceId: id,
         targetId: activeId,
@@ -1749,7 +2196,7 @@ async function onPost(req, res, url) {
         sendJson(res, 409, { ok: false, error: "The destination is no longer connected or the source has no current track." });
         return;
       }
-      if (activeId && activeId !== target) {
+      if (activeId && activeId !== target && id !== activeId) {
         sendJson(res, 409, {
           ok: false,
           error: "An active playback source exists. Request a relay-owned transfer instead of sending a device snapshot.",
@@ -1777,7 +2224,16 @@ async function onPost(req, res, url) {
         return;
       }
       const transferId = String(body.transferId || `transfer-${Date.now().toString(36)}-${seq}`).slice(0, 80);
-      await requestFreshState(activeId);
+      const existing = transferStates.get(transferId);
+      const currentSnapshotTrackId = playbackSnapshots.get(activeId)?.trackId || activeTrackId;
+      const alreadyDelivered = existing && ["requested", "snapshot-received", "target-command-sent", "completed"].includes(existing.status) &&
+        (existing.status === "completed" || activeId === target || existing.trackId === currentSnapshotTrackId);
+      if (alreadyDelivered) {
+        sendJson(res, 200, { ok: true, pulled: true, transferId, replayed: true, devices: listDevices(), activeId });
+        return;
+      }
+      const requestHasFreshSnapshot = id === activeId && Boolean(body.trackId || body.mediaUrl);
+      if (!requestHasFreshSnapshot) await requestFreshState(activeId);
       const cachedSnapshot = playbackSnapshots.get(activeId);
       if (!cachedSnapshot || (!cachedSnapshot.mediaUrl && !cachedSnapshot.mediaQueue.length)) {
         recordDiagnostic("transfer-snapshot-missing", {
@@ -1793,14 +2249,20 @@ async function onPost(req, res, url) {
         return;
       }
       const state = currentPlaybackState(activeId);
+      const reportedSnapshot = requestHasFreshSnapshot ? playbackSnapshot(body, activeTrackId) : null;
       const snapshot = {
         ...cachedSnapshot,
-        trackId: activeTrackId || cachedSnapshot.trackId,
-        position: state?.position ?? cachedSnapshot.position,
-        duration: state?.duration || cachedSnapshot.duration,
+        ...(reportedSnapshot || {}),
+        trackId: reportedSnapshot?.trackId || activeTrackId || cachedSnapshot.trackId,
+        position: reportedSnapshot?.position ?? state?.position ?? cachedSnapshot.position,
+        duration: reportedSnapshot?.duration || state?.duration || cachedSnapshot.duration,
+        shuffle: reportedSnapshot?.shuffle ?? cachedSnapshot.shuffle,
+        repeat: reportedSnapshot?.repeat ?? cachedSnapshot.repeat,
+        shouldPlay: reportedSnapshot?.shouldPlay ?? true,
         transferTo: target,
         transferId,
       };
+      playbackSnapshots.set(activeId, snapshot);
       setTransferState(transferId, "requested", {
         sourceId: activeId,
         targetId: target,
@@ -1844,7 +2306,19 @@ const server = createServer((req, res) => {
     return;
   }
   if (req.method === "GET" && url.pathname === "/v1/health") {
-    sendJson(res, 200, { ok: true, service: "petrify", version: RELAY_VERSION, connectProtocol: 8, capabilities: ["queue-voting", "queue-management", "independent-voting", "party-reactions"], party: party.on, devices: listDevices() });
+    sendJson(res, 200, {
+      ok: true,
+      service: "petrify",
+      version: RELAY_VERSION,
+      connectProtocol: 8,
+      licensing: {
+        enforcementEnabled: LICENSE_ENFORCEMENT_ENABLED,
+        relayRequireLicense: RELAY_REQUIRE_LICENSE,
+      },
+      capabilities: ["queue-voting", "queue-management", "independent-voting", "party-reactions"],
+      party: party.on,
+      devices: listDevices(),
+    });
     return;
   }
   const guestPage = /^\/party\/([a-f0-9]{24})$/.exec(url.pathname);
@@ -1885,11 +2359,12 @@ const server = createServer((req, res) => {
     }
     res.writeHead(200, {
       "Content-Type": "text/event-stream",
-      "Cache-Control": "no-cache, no-store, no-transform",
+      "Cache-Control": "no-cache, no-transform",
       "Connection": "keep-alive",
       "X-Accel-Buffering": "no",
       "Referrer-Policy": "no-referrer",
     });
+    if (typeof res.flushHeaders === "function") res.flushHeaders();
     const stream = {
       res,
       inviteId: streamData.inviteId,
@@ -1905,7 +2380,10 @@ const server = createServer((req, res) => {
         res.end();
         return;
       }
-      if (!res.destroyed) res.write(": keep-alive\n\n");
+      if (!res.destroyed) {
+        res.write(": keep-alive\n\n");
+        res.flush?.();
+      }
     }, 15_000);
     partyGuestStreams.add(stream);
     res.on("close", () => {
@@ -1980,17 +2458,71 @@ const server = createServer((req, res) => {
     return;
   }
   if (req.method === "GET" && url.pathname === "/v1/devices") {
-    sendJson(res, 200, { devices: listDevices(), activeId });
+    const deviceId = String(url.searchParams.get("device") || "").slice(0, 64);
+    if (!deviceId) {
+      sendJson(res, 200, { devices: listDevices(), activeId });
+      return;
+    }
+    if (!relayEntitled(req)) {
+      sendJson(res, 402, { ok: false, error: "A Petrify Pro entitlement is required for Relay or Party access." });
+      return;
+    }
+    if (!devices.has(deviceId)) {
+      sendJson(res, 409, { ok: false, error: "This device is not connected to the relay." });
+      return;
+    }
+    if (!devicePollAllowed(deviceId)) {
+      sendJson(res, 429, { ok: false, error: "Relay command polling is temporarily rate limited." });
+      return;
+    }
+    const afterValue = url.searchParams.get("after");
+    const after = afterValue === null ? null : Number(afterValue);
+    if (after !== null && (!Number.isSafeInteger(after) || after < 0)) {
+      sendJson(res, 400, { ok: false, error: "Invalid relay command cursor." });
+      return;
+    }
+    const includePending = after === null || url.searchParams.get("includePending") === "1";
+    const pendingCommands = includePending
+      ? [...pendingTransfers.values()].flatMap((pending) => [
+          ...(pending.targetId === deviceId && pending.command ? [pending.command] : []),
+          ...(pending.sourceId === deviceId && pending.sourceStopCommand ? [pending.sourceStopCommand] : []),
+        ])
+      : [];
+    const recentCommands = after === null
+      ? []
+      : (deviceCommandHistory.get(deviceId) || [])
+        .filter((entry) => Date.now() - entry.createdAt < 30_000 && Number(entry.command.id) > after)
+        .map((entry) => entry.command);
+    const commands = [...new Map(
+      [...pendingCommands, ...recentCommands].map((command) => [Number(command.id), command]),
+    ).values()].sort((left, right) => Number(left.id) - Number(right.id));
+    sendJson(res, 200, {
+      devices: listDevices(),
+      activeId,
+      commands,
+      latestCommandId: seq - 1,
+    });
     return;
   }
-  if (req.method === "GET" && url.pathname === "/api/jf") {
+  if ((req.method === "GET" || req.method === "DELETE") &&
+      (url.pathname === "/api/jf" || url.pathname.startsWith("/api/jf/"))) {
     proxyJellyfin(req, res, url).catch((err) => {
+      const base = url.searchParams.get("base");
+      if (base) fastOrigins.delete(base.replace(/\/+$/, ""));
       res.writeHead(502);
       res.end(err instanceof Error ? err.message : "Proxy failed");
     });
     return;
   }
   if (req.method === "GET" && (url.pathname === "/api/connect-live" || url.pathname === "/v1/connect")) {
+    if (!relayEntitled(req)) {
+      sendJson(res, 402, { ok: false, error: "A Petrify Pro entitlement is required for Relay or Party access." });
+      return;
+    }
+    if (!relayRateAllowed(req)) {
+      sendJson(res, 429, { ok: false, error: "Too many relay connections. Try again later." });
+      return;
+    }
     const id = (url.searchParams.get("device") || "").slice(0, 64);
     const name = (url.searchParams.get("name") || "Petrify").slice(0, 40);
     const kind = ["phone", "tablet", "laptop", "desktop"].includes(url.searchParams.get("kind") || "") ? url.searchParams.get("kind") : "";
@@ -2004,10 +2536,16 @@ const server = createServer((req, res) => {
       "Content-Type": "text/event-stream",
       "Cache-Control": "no-cache, no-transform",
       Connection: "keep-alive",
+      "X-Accel-Buffering": "no",
     });
+    if (typeof res.flushHeaders === "function") res.flushHeaders();
     res.write(": open\n\n");
+    res.flush?.();
     const keepalive = setInterval(() => {
-      if (!res.destroyed) res.write(": keep-alive\n\n");
+      if (!res.destroyed) {
+        res.write(": keep-alive\n\n");
+        res.flush?.();
+      }
     }, 15_000);
     let bucket = devices.get(id);
     if (!bucket) {
@@ -2023,6 +2561,12 @@ const server = createServer((req, res) => {
     recordDiagnostic("device-connected", { deviceId: id, name });
     broadcast(room(null));
     if (party.on) writeSse(res, room({ type: "PARTY", party: partyPublic(id) }));
+    // A transfer sent while this device's previous connection was stalled is delivered again;
+    // clients ignore a command id they already applied.
+    for (const pending of pendingTransfers.values()) {
+      if (pending.targetId === id && pending.command) writeSse(res, room(pending.command));
+    }
+    writeSse(res, room({ type: "SYNC_READY", to: id, latestCommandId: seq - 1 }));
     res.on("close", () => {
       clearInterval(keepalive);
       bucket.res.delete(res);

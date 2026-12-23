@@ -8,12 +8,12 @@
     "category": "General",
     "versions": [
       {
-        "version": "1.2.8.0",
-        "changelog": "Relay 1.2.8: updated clients can opt into quick Jellyfin authentication and scan the catalog separately; legacy clients retain full catalog responses. Playback handoffs and global Party stop remain supported.",
+        "version": "1.2.9.0",
+        "changelog": "Relay 1.2.9: updates the bundled relay with flushed SSE responses and low-latency iOS Safari command polling.",
         "targetAbi": "10.10.0.0",
         "sourceUrl": "https://raw.githubusercontent.com/VW-Doktorwhom-VW/Petrify-Relay/main/build/Petrify.zip",
-        "checksum": "4bc15f1191a4d86466a32092711ce827",
-        "timestamp": "2026-10-28T12:02:53Z"
+        "checksum": "ea53098e0447e24ea6c5ab7514a01a9a",
+        "timestamp": "2026-12-23T18:07:28Z"
       }
     ]
   }
