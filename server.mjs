@@ -1,4 +1,4 @@
-﻿/**
+/**
  * Petrify service. Run this on the machine that stays on.
  * Clients (Windows app, Android app, browser) connect to it.
  * They do not connect to each other.
@@ -32,6 +32,7 @@ const TRANSFER_ACK_TIMEOUT_MS = Math.max(
   100,
   Number(process.env.PETRIFY_TRANSFER_TIMEOUT_MS) || 60_000,
 );
+const TRANSFER_SOURCE_STOP_TIMEOUT_MS = 250;
 const userByToken = new Map();
 const hlsPlaySessionAliases = new Map();
 const partyInvites = new Map();
@@ -166,6 +167,7 @@ function restorePartyTimeline(snapshot) {
 
 const freshWaiters = new Map();
 const MAX_TRANSFER_QUEUE_IDS = 25000;
+const preparedTransferIds = new Set();
 
 // Asks the playing device for its exact position, only when a transfer is requested.
 function requestFreshState(deviceId, ms = 1200) {
@@ -228,6 +230,7 @@ function playbackSnapshot(body, fallbackTrackId = "") {
         album: String(item.album || ""),
         url: item.url,
         cover: String(item.cover || ""),
+        ...(typeof item.adaptive === "boolean" ? { adaptive: item.adaptive } : {}),
       }))
     : [];
   if (!mediaQueue.length && trackId && mediaUrl) {
@@ -238,6 +241,7 @@ function playbackSnapshot(body, fallbackTrackId = "") {
       album: String(body.album || ""),
       url: mediaUrl,
       cover: String(body.cover || ""),
+      ...(typeof body.adaptive === "boolean" ? { adaptive: body.adaptive } : {}),
     });
   }
   const queue = Array.isArray(body.queue)
@@ -288,6 +292,14 @@ function recordDiagnostic(event, details = {}) {
 
 function setTransferState(transferId, status, details = {}) {
   if (!transferId) return;
+  const previous = transferStates.get(transferId);
+  const order = { requested: 0, "snapshot-received": 1, "target-command-sent": 2, completed: 3, failed: 3, superseded: 3 };
+  const terminal = new Set(["completed", "failed", "superseded"]);
+  if (
+    previous &&
+    ((terminal.has(previous.status) && status !== previous.status) ||
+      (order[status] ?? 0) < (order[previous.status] ?? 0))
+  ) return previous;
   const entry = { transferId, status, updatedAt: new Date().toISOString(), ...details };
   transferStates.set(transferId, entry);
   recordDiagnostic(`transfer-${status}`, { transferId, ...details });
@@ -295,14 +307,84 @@ function setTransferState(transferId, status, details = {}) {
   broadcast(room({ type: "TRANSFER_STATUS", id: seq++, transfer: entry }));
 }
 
-function stopDevice(deviceId, transferId = "") {
+function stopDevice(deviceId, transferId = "", trackId = "") {
   const device = devices.get(deviceId);
   if (!device || (party.on && !transferId)) return null;
-  const stop = { type: "STOP", id: seq++, to: deviceId, transferId };
+  const stop = { type: "STOP", id: seq++, to: deviceId, transferId, ...(trackId ? { trackId } : {}) };
   const deliveredConnections = dispatchDeviceCommand(deviceId, stop);
   const state = playbackState.get(deviceId);
   if (state) savePlaybackState(deviceId, { ...currentPlaybackState(deviceId), playing: false });
   return { commandId: stop.id, deliveredConnections, command: stop };
+}
+
+function waitForTransferSourceStop(pending) {
+  return new Promise((resolve) => {
+    const finish = (state) => {
+      if (pending.sourceStopTimer) clearTimeout(pending.sourceStopTimer);
+      pending.sourceStopTimer = null;
+      pending.sourceStopWaiter = null;
+      resolve(state);
+    };
+    pending.sourceStopWaiter = finish;
+    pending.sourceStopTimer = setTimeout(() => finish(null), TRANSFER_SOURCE_STOP_TIMEOUT_MS);
+  });
+}
+
+function confirmTransferSourceStop(sourceId, transferId, body) {
+  const pending = pendingTransfers.get(transferId);
+  if (
+    !sourceId ||
+    !pending ||
+    pending.sourceId !== sourceId ||
+    !pending.sourceStopDispatched ||
+    !devices.has(sourceId)
+  ) {
+    return {
+      status: 409,
+      body: { ok: false, error: "Source stop acknowledgement does not match an active transfer." },
+    };
+  }
+  if (!pending.sourceStopWaiter) return { status: 200, body: { ok: true, ignored: true } };
+
+  const reportedTrackId = String(body.trackId || "");
+  if (pending.sourceTrackId && reportedTrackId !== pending.sourceTrackId) {
+    return {
+      status: 409,
+      body: { ok: false, error: "Source stop acknowledgement track does not match the transfer." },
+    };
+  }
+  const position = Number(body.position);
+  const duration = Number(body.duration);
+  if (!Number.isFinite(position) || position < 0) {
+    return { status: 400, body: { ok: false, error: "Source stop acknowledgement has an invalid position." } };
+  }
+  const stoppedPosition = position;
+  const stoppedDuration = Number.isFinite(duration) && duration > 0
+    ? duration
+    : pending.sourceState.duration;
+  pending.sourceState = {
+    ...pending.sourceState,
+    position: stoppedPosition,
+    duration: stoppedDuration,
+  };
+  pending.command.position = stoppedPosition;
+  pending.command.duration = stoppedDuration;
+  pending.command.sourceWasPlaying = false;
+  savePlaybackState(sourceId, {
+    playing: false,
+    position: stoppedPosition,
+    duration: stoppedDuration,
+  });
+  recordDiagnostic("transfer-source-stop-confirmed", {
+    transferId,
+    sourceId,
+    targetId: pending.targetId,
+    trackId: reportedTrackId,
+    position: stoppedPosition,
+    duration: stoppedDuration,
+  });
+  pending.sourceStopWaiter({ position: stoppedPosition, duration: stoppedDuration });
+  return { status: 200, body: { ok: true } };
 }
 
 function supersedePendingTransfers(sourceId, targetId, newTransferId) {
@@ -318,6 +400,7 @@ function supersedePendingTransfers(sourceId, targetId, newTransferId) {
       continue;
     }
     clearTimeout(pending.timer);
+    pending.sourceStopWaiter?.(null);
     pendingTransfers.delete(transferId);
     setTransferState(transferId, "superseded", {
       sourceId: pending.sourceId,
@@ -333,6 +416,7 @@ function restoreTransferSource(transferId, reason) {
   const pending = pendingTransfers.get(transferId);
   if (!pending) return;
   clearTimeout(pending.timer);
+  pending.sourceStopWaiter?.(null);
   pendingTransfers.delete(transferId);
   stopDevice(pending.targetId, transferId);
   savePlaybackState(pending.targetId, {
@@ -515,12 +599,12 @@ async function login(body, req) {
     return items;
   };
   const trackItems = await pages(
-    `${q}?IncludeItemTypes=Audio&Recursive=true&SortBy=DateCreated&SortOrder=Descending&Fields=Album,AlbumArtists,Artists,Genres,RunTimeTicks,MediaSources,ProductionYear,ReplayGainTrackGain,ReplayGainTrackPeak`,
+    `${q}?IncludeItemTypes=Audio&Recursive=true&SortBy=DateCreated&SortOrder=Descending&Fields=Genres,Tags,MediaSources`,
     2000,
   );
   if (!trackItems) return { ok: false, error: "Library request failed." };
   const albumItems =
-    (await pages(`${q}?IncludeItemTypes=MusicAlbum&Recursive=true&SortBy=SortName&SortOrder=Ascending&Fields=AlbumArtists,ProductionYear,DateCreated`)) || [];
+    (await pages(`${q}?IncludeItemTypes=MusicAlbum&Recursive=true&SortBy=SortName&SortOrder=Ascending`)) || [];
   const toTrack = (item) => {
     const id = String(item.Id || "");
     const albumId = String(item.AlbumId || "");
@@ -573,7 +657,7 @@ async function login(body, req) {
   for (const playlist of playlistItems) {
     const id = String(playlist.Id || "");
     const children =
-      (await pages(`/Playlists/${id}/Items?UserId=${userId}&Fields=Album,AlbumArtists,Artists,Genres,RunTimeTicks,MediaSources,ProductionYear,ReplayGainTrackGain,ReplayGainTrackPeak`, 3000)) || [];
+      (await pages(`/Playlists/${id}/Items?UserId=${userId}&Fields=Genres,Tags,MediaSources`, 3000)) || [];
     for (const item of children) {
       const track = toTrack(item);
       if (track.id && !known.has(track.id)) {
@@ -683,7 +767,7 @@ function broadcast(data, only) {
 // (PARTY_LEAD_MS) so all members can buffer, park on that exact frame, and start together.
 // Clients map server time to their own clock with an NTP-style offset (GET /v1/time):
 //   local play time = anchorAt - clockOffset,  where clockOffset = serverClock - localClock.
-const RELAY_VERSION = "1.2.9";
+const RELAY_VERSION = "1.2.8";
 const PARTY_LEAD_MS = Math.max(300, Number(process.env.PETRIFY_PARTY_LEAD_MS || 1000));
 // A new track needs a fresh stream on every member, so track changes get a longer runway.
 const PARTY_TRACK_LEAD_MS = Math.max(800, Number(process.env.PETRIFY_PARTY_TRACK_LEAD_MS || 2200));
@@ -1023,7 +1107,7 @@ async function guestSearch(body) {
     IncludeItemTypes: "Audio",
     Recursive: "true",
     Limit: "25",
-    Fields: "Album,Artists,RunTimeTicks",
+    Fields: "Genres,Tags,MediaSources",
   });
   const me = await jf(credentials.base, "/Users/Me", credentials.token, credentials.deviceId, {
     signal: AbortSignal.timeout(8000),
@@ -1055,7 +1139,7 @@ async function guestSuggest(req, body) {
   const credentials = partyCredentials();
   if (!guestId || !trackId || !credentials) return { ok: false, error: "Invalid guest or track." };
   if (party.mediaQueue.some((item) => item.id === trackId)) return { ok: true, message: "Already queued." };
-  const response = await jf(credentials.base, `/Items/${encodeURIComponent(trackId)}?Fields=Album,Artists,RunTimeTicks`, credentials.token, credentials.deviceId, {
+  const response = await jf(credentials.base, `/Items/${encodeURIComponent(trackId)}?Fields=Genres,Tags,MediaSources`, credentials.token, credentials.deviceId, {
     signal: AbortSignal.timeout(8000),
   });
   if (!response.ok) return { ok: false, error: `Track lookup failed (${response.status}).` };
@@ -1406,7 +1490,7 @@ function partyAction(body, zoneAuthorized = false) {
   return false;
 }
 
-function playOn(target, body) {
+async function playOn(target, body) {
   const transferId = String(body.transferId || "");
   const pendingForTarget = transferId && activeId === target
     ? [...pendingTransfers.entries()].find(([pendingId, pending]) =>
@@ -1416,6 +1500,7 @@ function playOn(target, body) {
   const sourceTrackId = pendingForTarget?.[1].sourceTrackId || activeTrackId;
   let sourceState = pendingForTarget?.[1].sourceState ||
     currentPlaybackState(sourceId) || { playing: false, position: 0, duration: 0 };
+  const sourceWasPlaying = Boolean(sourceState.playing);
   const targetDevice = devices.get(target);
   if (activeId && activeId !== target && !transferId) stopDevice(activeId);
   const snapshot = playbackSnapshot(body, activeTrackId);
@@ -1427,6 +1512,7 @@ function playOn(target, body) {
       duration: snapshot.duration,
     };
   }
+  dispatchTransferPrepare(target, snapshot, transferId, sourceWasPlaying);
   const command = {
     type: "PLAY",
     id: seq++,
@@ -1444,6 +1530,7 @@ function playOn(target, body) {
     shuffle: snapshot.shuffle,
     repeat: snapshot.repeat,
     shouldPlay: snapshot.shouldPlay,
+    sourceWasPlaying,
     transferId,
     sentAt: Date.now(),
   };
@@ -1469,6 +1556,9 @@ function playOn(target, body) {
       targetId: target,
       command,
       sourceStopCommand: null,
+      sourceStopDispatched: false,
+      sourceStopWaiter: null,
+      sourceStopTimer: null,
       timer: setTimeout(
         () => restoreTransferSource(transferId, "Destination did not confirm playback in time."),
         TRANSFER_ACK_TIMEOUT_MS,
@@ -1477,8 +1567,11 @@ function playOn(target, body) {
     pending.timer.unref?.();
     pendingTransfers.set(transferId, pending);
     if (snapshot.shouldPlay && sourceId && sourceId !== target) {
-      const stop = stopDevice(sourceId, transferId);
+      const sourceStopState = waitForTransferSourceStop(pending);
+      const stop = stopDevice(sourceId, transferId, sourceTrackId);
       pending.sourceStopCommand = stop?.command ?? null;
+      pending.sourceStopDispatched = Boolean(stop?.deliveredConnections);
+      command.sourceWasPlaying = false;
       recordDiagnostic("transfer-source-stop-dispatched", {
         transferId,
         sourceId,
@@ -1487,12 +1580,15 @@ function playOn(target, body) {
         commandId: stop?.commandId ?? null,
         deliveredConnections: stop?.deliveredConnections ?? 0,
       });
+      if (pending.sourceStopDispatched) await sourceStopState;
+      else pending.sourceStopWaiter?.(null);
+      if (pendingTransfers.get(transferId) !== pending) return;
       recordDiagnostic("transfer-source-paused", {
         transferId,
         sourceId,
         targetId: target,
         trackId: sourceTrackId,
-        position: sourceState.position,
+        position: pending.sourceState.position,
       });
     } else {
       recordDiagnostic("transfer-source-stop-skipped", {
@@ -1508,10 +1604,54 @@ function playOn(target, body) {
       trackId: command.trackId,
       position: command.position,
       commandId: command.id,
+      commandType: "PLAY",
     });
   }
   dispatchDeviceCommand(target, command);
   broadcast(room(null));
+}
+
+function dispatchTransferPrepare(target, snapshot, transferId, sourceWasPlaying) {
+  if (!transferId || !snapshot.shouldPlay || preparedTransferIds.has(transferId)) return false;
+  const targetDevice = devices.get(target);
+  if (!targetDevice?.res.size) return false;
+  const command = {
+    type: "PREPARE",
+    id: seq++,
+    to: target,
+    trackId: snapshot.trackId,
+    mediaUrl: targetMediaUrl(snapshot.mediaUrl, targetDevice),
+    title: snapshot.title,
+    artist: snapshot.artist,
+    album: snapshot.album,
+    cover: snapshot.cover,
+    position: snapshot.position,
+    duration: snapshot.duration,
+    queue: snapshot.queue,
+    mediaQueue: snapshot.mediaQueue.map((item) => ({ ...item, url: targetMediaUrl(item.url, targetDevice) })),
+    shuffle: snapshot.shuffle,
+    repeat: snapshot.repeat,
+    shouldPlay: snapshot.shouldPlay,
+    sourceWasPlaying: Boolean(sourceWasPlaying),
+    transferId,
+    sentAt: Date.now(),
+  };
+  if (typeof snapshot.volume === "number" && Number.isFinite(snapshot.volume)) {
+    command.volume = Math.max(0, Math.min(1, snapshot.volume));
+  }
+  preparedTransferIds.add(transferId);
+  const expiry = setTimeout(() => preparedTransferIds.delete(transferId), 60_000);
+  expiry.unref?.();
+  const deliveredConnections = dispatchDeviceCommand(target, command);
+  recordDiagnostic("transfer-target-prepare-dispatched", {
+    transferId,
+    targetId: target,
+    trackId: snapshot.trackId,
+    position: snapshot.position,
+    commandId: command.id,
+    deliveredConnections,
+  });
+  return true;
 }
 
 async function resolveUserId(root, token, deviceId, deviceName) {
@@ -2018,7 +2158,7 @@ async function onPost(req, res, url) {
     }
     const details = body.details && typeof body.details === "object" ? body.details : {};
     const safeDetails = {};
-    for (const key of ["transferId", "trackId", "targetId", "sourceId", "commandId", "position", "duration", "elapsedMs", "elapsedSource", "elapsedSinceRequestMs", "elapsedSinceItemCreatedMs", "elapsedSinceReadyMs", "elapsedSinceRelayCommandMs", "deliveryDelayMs", "deliveryDelaySource", "nativeToWebViewDelayMs", "serverSentAt", "receivedAtMs", "sentAtMs", "streamStartPosition", "targetPosition", "graceRemainingMs", "tier", "adaptive", "queueBytes", "queueCount", "requestedTrackId", "activeTrackId", "status", "transport", "reason", "method", "path", "httpStatus", "error", "playing", "buffering", "playerStatus", "itemStatus", "waitReason", "rate", "bufferEmpty", "likelyToKeepUp", "stallCount", "bytesTransferred", "mediaRequests", "previousPosition", "currentPosition", "requestedPosition", "userInitiated", "callStack", "requestedStreamURL", "lockedStreamURL", "preferredPeakBitRate", "adaptiveTargetBitrate", "indicatedBitrate", "observedBitrate", "observedMaxBitrate", "indicatedAverageBitrate", "indicatedPeakBitrate", "errorDomain", "errorCode", "errorLogStatus", "errorLogDomain", "errorLogURL", "errorLogComment", "accessLogURL", "preferredForwardBufferDuration", "url", "rangeRequested", "rangeForwarded", "upstreamStatus", "upstreamContentRange", "upstreamAcceptRanges", "contentLength", "universal"]) {
+    for (const key of ["transferId", "trackId", "targetId", "sourceId", "commandId", "position", "duration", "elapsedMs", "elapsedSource", "elapsedSinceRequestMs", "elapsedSinceItemCreatedMs", "elapsedSinceReadyMs", "elapsedSinceRelayCommandMs", "deliveryDelayMs", "deliveryDelaySource", "nativeToWebViewDelayMs", "serverSentAt", "receivedAtMs", "sentAtMs", "streamStartPosition", "targetPosition", "graceRemainingMs", "tier", "adaptive", "queueBytes", "queueCount", "requestedTrackId", "activeTrackId", "status", "transport", "trigger", "pollUrl", "afterCursor", "serverAfterCursor", "pendingCommandIds", "recentCommandIds", "returnedCommandIds", "pollStartedAt", "intervalMs", "timeoutMs", "commandCount", "reason", "method", "path", "httpStatus", "error", "playing", "buffering", "playerStatus", "itemStatus", "waitReason", "rate", "bufferEmpty", "likelyToKeepUp", "stallCount", "bytesTransferred", "mediaRequests", "previousPosition", "currentPosition", "requestedPosition", "userInitiated", "callStack", "requestedStreamURL", "lockedStreamURL", "preferredPeakBitRate", "adaptiveTargetBitrate", "indicatedBitrate", "observedBitrate", "observedMaxBitrate", "indicatedAverageBitrate", "indicatedPeakBitrate", "errorDomain", "errorCode", "errorLogStatus", "errorLogDomain", "errorLogURL", "errorLogComment", "accessLogURL", "preferredForwardBufferDuration", "url", "rangeRequested", "rangeForwarded", "upstreamStatus", "upstreamContentRange", "upstreamAcceptRanges", "contentLength", "universal"]) {
       if (details[key] !== undefined) safeDetails[key] = String(details[key]).slice(0, 240);
     }
     if (safeDetails.error) {
@@ -2040,6 +2180,12 @@ async function onPost(req, res, url) {
   }
   if (url.pathname === "/v1/transfer-state") {
     const transferId = String(body.transferId || "").slice(0, 80);
+    if (body.sourceStopAck === true) {
+      const sourceId = String(body.deviceId || "").slice(0, 64);
+      const acknowledgement = confirmTransferSourceStop(sourceId, transferId, body);
+      sendJson(res, acknowledgement.status, acknowledgement.body);
+      return;
+    }
     const state = transferStates.get(transferId);
     if (body.transferAck === true || body.transferAck === false) {
       const targetId = String(body.deviceId || "").slice(0, 64);
@@ -2052,6 +2198,25 @@ async function onPost(req, res, url) {
         return;
       }
       if (!body.transferAck) {
+        const commandId = Number(body.commandId);
+        const pending = pendingTransfers.get(transferId);
+        if (
+          state.status !== "target-command-sent" ||
+          state.commandType !== "PLAY" ||
+          !Number.isSafeInteger(commandId) ||
+          commandId !== state.commandId ||
+          pending?.command?.id !== commandId
+        ) {
+          recordDiagnostic("transfer-failure-ignored", {
+            transferId,
+            targetId,
+            commandId: Number.isSafeInteger(commandId) ? commandId : null,
+            expectedCommandId: state.commandId ?? null,
+            reason: "failure-is-not-for-current-play-command",
+          });
+          sendJson(res, 200, { ok: true, ignored: true });
+          return;
+        }
         restoreTransferSource(transferId, String(body.error || "Destination could not start playback.").slice(0, 240));
         sendJson(res, 200, { ok: true });
         return;
@@ -2063,7 +2228,13 @@ async function onPost(req, res, url) {
       }
       clearTimeout(pending.timer);
       pendingTransfers.delete(transferId);
-      if (pending.sourceId && pending.sourceId !== targetId) stopDevice(pending.sourceId, transferId);
+      if (
+        pending.sourceId &&
+        pending.sourceId !== targetId &&
+        !pending.sourceStopDispatched
+      ) {
+        stopDevice(pending.sourceId, transferId, pending.sourceTrackId);
+      }
       activeId = targetId;
       activeTrackId = state.trackId || activeTrackId;
       const targetState = playbackState.get(targetId) || { playing: true, position: 0, duration: 0 };
@@ -2141,6 +2312,11 @@ async function onPost(req, res, url) {
       sendJson(res, 200, { ok: true, activeId });
       return;
     }
+    if (typeof body.transferStopAck === "string") {
+      const acknowledgement = confirmTransferSourceStop(id, body.transferStopAck.slice(0, 80), body);
+      sendJson(res, acknowledgement.status, acknowledgement.body);
+      return;
+    }
     if (typeof body.playing === "boolean") {
       if (id && id === activeId && devices.has(id)) {
         savePlaybackState(id, {
@@ -2209,7 +2385,7 @@ async function onPost(req, res, url) {
         trackId: String(body.trackId || ""),
         position: Number(body.position) || 0,
       });
-      playOn(target, body);
+      await playOn(target, body);
       sendJson(res, 200, { ok: true, devices: listDevices(), activeId });
       return;
     }
@@ -2233,6 +2409,19 @@ async function onPost(req, res, url) {
         return;
       }
       const requestHasFreshSnapshot = id === activeId && Boolean(body.trackId || body.mediaUrl);
+      const cachedBeforeReport = playbackSnapshots.get(activeId);
+      if (!requestHasFreshSnapshot && cachedBeforeReport) {
+        const sourceState = currentPlaybackState(activeId);
+        dispatchTransferPrepare(
+          target,
+          {
+            ...cachedBeforeReport,
+            position: sourceState?.position ?? cachedBeforeReport.position,
+          },
+          transferId,
+          sourceState?.playing === true,
+        );
+      }
       if (!requestHasFreshSnapshot) await requestFreshState(activeId);
       const cachedSnapshot = playbackSnapshots.get(activeId);
       if (!cachedSnapshot || (!cachedSnapshot.mediaUrl && !cachedSnapshot.mediaQueue.length)) {
@@ -2276,7 +2465,7 @@ async function onPost(req, res, url) {
         trackId: snapshot.trackId,
         position: snapshot.position,
       });
-      playOn(target, snapshot);
+      await playOn(target, snapshot);
       sendJson(res, 200, { ok: true, pulled: true, transferId, delivery: "cached-snapshot", devices: listDevices(), activeId });
       return;
     }
@@ -2287,7 +2476,7 @@ async function onPost(req, res, url) {
       });
       return;
     }
-    if (target && devices.get(target)?.res.size && (body.trackId || body.mediaUrl)) playOn(target, body);
+    if (target && devices.get(target)?.res.size && (body.trackId || body.mediaUrl)) await playOn(target, body);
     else broadcast(room(null));
     const ok = Boolean(target && devices.get(target)?.res.size && (body.trackId || body.mediaUrl));
     if (!ok) recordDiagnostic("play-request-rejected", { deviceId: id, targetId: target, reason: "Target is not connected or track data is missing." });
@@ -2458,6 +2647,8 @@ const server = createServer((req, res) => {
     return;
   }
   if (req.method === "GET" && url.pathname === "/v1/devices") {
+    res.setHeader("Cache-Control", "no-store, no-cache, must-revalidate");
+    res.setHeader("Pragma", "no-cache");
     const deviceId = String(url.searchParams.get("device") || "").slice(0, 64);
     if (!deviceId) {
       sendJson(res, 200, { devices: listDevices(), activeId });
@@ -2481,13 +2672,10 @@ const server = createServer((req, res) => {
       sendJson(res, 400, { ok: false, error: "Invalid relay command cursor." });
       return;
     }
-    const includePending = after === null || url.searchParams.get("includePending") === "1";
-    const pendingCommands = includePending
-      ? [...pendingTransfers.values()].flatMap((pending) => [
-          ...(pending.targetId === deviceId && pending.command ? [pending.command] : []),
-          ...(pending.sourceId === deviceId && pending.sourceStopCommand ? [pending.sourceStopCommand] : []),
-        ])
-      : [];
+    const pendingCommands = [...pendingTransfers.values()].flatMap((pending) => [
+      ...(pending.targetId === deviceId && pending.command ? [pending.command] : []),
+      ...(pending.sourceId === deviceId && pending.sourceStopCommand ? [pending.sourceStopCommand] : []),
+    ]);
     const recentCommands = after === null
       ? []
       : (deviceCommandHistory.get(deviceId) || [])
@@ -2501,6 +2689,12 @@ const server = createServer((req, res) => {
       activeId,
       commands,
       latestCommandId: seq - 1,
+      pollDebug: {
+        after,
+        pendingCommandIds: pendingCommands.map((command) => Number(command.id)),
+        recentCommandIds: recentCommands.map((command) => Number(command.id)),
+        returnedCommandIds: commands.map((command) => Number(command.id)),
+      },
     });
     return;
   }
