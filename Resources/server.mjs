@@ -13,6 +13,7 @@ import { networkInterfaces } from "node:os";
 import { createHash, randomBytes, timingSafeEqual, verify as verifyEd25519 } from "node:crypto";
 import { readFile } from "node:fs/promises";
 import { URL } from "node:url";
+import { WebSocket, WebSocketServer } from "ws";
 import { jellyfinMusicRequest } from "./jellyfin-music.mjs";
 import { missingContentRange } from "./jellyfin-range.mjs";
 
@@ -110,8 +111,38 @@ function devicePollAllowed(deviceId) {
   return bucket.count <= 100;
 }
 
+function deviceConnectionCount(device) {
+  return (device?.res?.size || 0) + (device?.sockets?.size || 0);
+}
+
+function sendDeviceMessage(device, data) {
+  if (!device) return 0;
+  device.res ||= new Set();
+  device.sockets ||= new Set();
+  for (const response of device.res) {
+    try {
+      writeSse(response, data);
+    } catch {
+      device.res.delete(response);
+    }
+  }
+  for (const socket of device.sockets) {
+    if (socket.readyState !== WebSocket.OPEN) {
+      device.sockets.delete(socket);
+      continue;
+    }
+    try {
+      socket.send(JSON.stringify(data));
+    } catch {
+      device.sockets.delete(socket);
+    }
+  }
+  return deviceConnectionCount(device);
+}
+
 function dispatchDeviceCommand(deviceId, command) {
   if (!deviceId || !command || !Number.isSafeInteger(Number(command.id))) return 0;
+  command.sentAt = Date.now();
   const history = (deviceCommandHistory.get(deviceId) || [])
     .filter((entry) => Date.now() - entry.createdAt < 30_000);
   history.push({ command, createdAt: Date.now() });
@@ -119,8 +150,7 @@ function dispatchDeviceCommand(deviceId, command) {
   deviceCommandHistory.set(deviceId, history);
   const device = devices.get(deviceId);
   if (!device) return 0;
-  for (const response of device.res) writeSse(response, room(command));
-  return device.res.size;
+  return sendDeviceMessage(device, room(command));
 }
 
 function playSessionAliasKey(base, deviceId, clientPlaySessionId) {
@@ -172,7 +202,7 @@ const preparedTransferIds = new Set();
 // Asks the playing device for its exact position, only when a transfer is requested.
 function requestFreshState(deviceId, ms = 1200) {
   const device = devices.get(deviceId);
-  if (!device || !device.res.size) return Promise.resolve(false);
+  if (!deviceConnectionCount(device)) return Promise.resolve(false);
   return new Promise((resolve) => {
     const timer = setTimeout(() => {
       freshWaiters.delete(deviceId);
@@ -367,9 +397,11 @@ function confirmTransferSourceStop(sourceId, transferId, body) {
     position: stoppedPosition,
     duration: stoppedDuration,
   };
-  pending.command.position = stoppedPosition;
-  pending.command.duration = stoppedDuration;
-  pending.command.sourceWasPlaying = false;
+  if (pending.command) {
+    pending.command.position = stoppedPosition;
+    pending.command.duration = stoppedDuration;
+    pending.command.sourceWasPlaying = false;
+  }
   savePlaybackState(sourceId, {
     playing: false,
     position: stoppedPosition,
@@ -429,7 +461,7 @@ function restoreTransferSource(transferId, reason) {
     savePlaybackState(pending.sourceId, pending.sourceState);
     if (pending.sourceState.playing) {
       const source = devices.get(pending.sourceId);
-      if (source?.res.size) {
+      if (deviceConnectionCount(source)) {
         const resume = {
           type: "CONTROL",
           id: seq++,
@@ -748,13 +780,7 @@ function writeSse(res, data) {
 function broadcast(data, only) {
   for (const [id, device] of devices) {
     if (only && (Array.isArray(only) ? !only.includes(id) : id !== only)) continue;
-    for (const res of device.res) {
-      try {
-        writeSse(res, data);
-      } catch {
-        device.res.delete(res);
-      }
-    }
+    sendDeviceMessage(device, data);
   }
 }
 
@@ -767,7 +793,7 @@ function broadcast(data, only) {
 // (PARTY_LEAD_MS) so all members can buffer, park on that exact frame, and start together.
 // Clients map server time to their own clock with an NTP-style offset (GET /v1/time):
 //   local play time = anchorAt - clockOffset,  where clockOffset = serverClock - localClock.
-const RELAY_VERSION = "1.2.8";
+const RELAY_VERSION = "1.3.0";
 const PARTY_LEAD_MS = Math.max(300, Number(process.env.PETRIFY_PARTY_LEAD_MS || 1000));
 // A new track needs a fresh stream on every member, so track changes get a longer runway.
 const PARTY_TRACK_LEAD_MS = Math.max(800, Number(process.env.PETRIFY_PARTY_TRACK_LEAD_MS || 2200));
@@ -904,13 +930,7 @@ function partyBroadcast() {
   schedulePartyAdvance();
   for (const [id, device] of devices) {
     const data = room({ type: "PARTY", party: partyPublic(id) });
-    for (const res of device.res) {
-      try {
-        writeSse(res, data);
-      } catch {
-        device.res.delete(res);
-      }
-    }
+    sendDeviceMessage(device, data);
   }
   for (const stream of partyGuestStreams) {
     try {
@@ -1515,7 +1535,7 @@ async function playOn(target, body) {
   dispatchTransferPrepare(target, snapshot, transferId, sourceWasPlaying);
   const command = {
     type: "PLAY",
-    id: seq++,
+    id: 0,
     to: target,
     trackId: String(body.trackId || ""),
     mediaUrl: targetMediaUrl(snapshot.mediaUrl, targetDevice),
@@ -1554,7 +1574,7 @@ async function playOn(target, body) {
       sourceTrackId,
       sourceState,
       targetId: target,
-      command,
+      command: null,
       sourceStopCommand: null,
       sourceStopDispatched: false,
       sourceStopWaiter: null,
@@ -1583,6 +1603,9 @@ async function playOn(target, body) {
       if (pending.sourceStopDispatched) await sourceStopState;
       else pending.sourceStopWaiter?.(null);
       if (pendingTransfers.get(transferId) !== pending) return;
+      command.position = pending.sourceState.position;
+      command.duration = pending.sourceState.duration;
+      command.sourceWasPlaying = false;
       recordDiagnostic("transfer-source-paused", {
         transferId,
         sourceId,
@@ -1598,6 +1621,8 @@ async function playOn(target, body) {
         reason: snapshot.shouldPlay ? "source-and-target-match" : "source-not-playing",
       });
     }
+    command.id = seq++;
+    pending.command = command;
     setTransferState(transferId, "target-command-sent", {
       sourceId,
       targetId: target,
@@ -1606,15 +1631,18 @@ async function playOn(target, body) {
       commandId: command.id,
       commandType: "PLAY",
     });
+  } else {
+    command.id = seq++;
   }
   dispatchDeviceCommand(target, command);
   broadcast(room(null));
+  return command;
 }
 
 function dispatchTransferPrepare(target, snapshot, transferId, sourceWasPlaying) {
   if (!transferId || !snapshot.shouldPlay || preparedTransferIds.has(transferId)) return false;
   const targetDevice = devices.get(target);
-  if (!targetDevice?.res.size) return false;
+  if (!deviceConnectionCount(targetDevice)) return false;
   const command = {
     type: "PREPARE",
     id: seq++,
@@ -2291,7 +2319,7 @@ async function onPost(req, res, url) {
       const actions = new Set(["PLAY", "PAUSE", "TOGGLE", "NEXT", "PREVIOUS", "SEEK"]);
       const action = String(body.control).toUpperCase();
       const active = devices.get(activeId);
-      if (!id || !devices.has(id) || !activeId || !active || !active.res.size || !actions.has(action)) {
+      if (!id || !devices.has(id) || !activeId || !deviceConnectionCount(active) || !actions.has(action)) {
         sendJson(res, 409, { ok: false, error: "There is no active playback device to control." });
         return;
       }
@@ -2362,7 +2390,7 @@ async function onPost(req, res, url) {
       };
       for (const [devId, device] of devices) {
         if (devId === id) continue;
-        for (const sock of device.res) writeSse(sock, room(command));
+        sendDeviceMessage(device, room(command));
       }
       sendJson(res, 200, { ok: true });
       return;
@@ -2385,14 +2413,20 @@ async function onPost(req, res, url) {
         trackId: String(body.trackId || ""),
         position: Number(body.position) || 0,
       });
-      await playOn(target, body);
-      sendJson(res, 200, { ok: true, devices: listDevices(), activeId });
+      const command = await playOn(target, body);
+      sendJson(res, 200, {
+        ok: true,
+        devices: listDevices(),
+        activeId,
+        ...(target === id && command ? { command } : {}),
+      });
       return;
     }
     if (body.pull) {
       const source = devices.get(activeId);
       const destination = devices.get(target);
-      if (!target || target === activeId || !destination?.res.size || !activeId || !source?.res.size) {
+      if (!target || target === activeId || !deviceConnectionCount(destination) || !activeId ||
+          !deviceConnectionCount(source)) {
         sendJson(res, 409, {
           ok: false,
           error: "Playback transfer needs a connected source and a connected, different destination.",
@@ -2405,7 +2439,16 @@ async function onPost(req, res, url) {
       const alreadyDelivered = existing && ["requested", "snapshot-received", "target-command-sent", "completed"].includes(existing.status) &&
         (existing.status === "completed" || activeId === target || existing.trackId === currentSnapshotTrackId);
       if (alreadyDelivered) {
-        sendJson(res, 200, { ok: true, pulled: true, transferId, replayed: true, devices: listDevices(), activeId });
+        const command = pendingTransfers.get(transferId)?.command;
+        sendJson(res, 200, {
+          ok: true,
+          pulled: true,
+          transferId,
+          replayed: true,
+          devices: listDevices(),
+          activeId,
+          ...(target === id && command ? { command } : {}),
+        });
         return;
       }
       const requestHasFreshSnapshot = id === activeId && Boolean(body.trackId || body.mediaUrl);
@@ -2465,22 +2508,40 @@ async function onPost(req, res, url) {
         trackId: snapshot.trackId,
         position: snapshot.position,
       });
-      await playOn(target, snapshot);
-      sendJson(res, 200, { ok: true, pulled: true, transferId, delivery: "cached-snapshot", devices: listDevices(), activeId });
+      const command = await playOn(target, snapshot);
+      sendJson(res, 200, {
+        ok: true,
+        pulled: true,
+        transferId,
+        delivery: "cached-snapshot",
+        devices: listDevices(),
+        activeId,
+        ...(target === id && command ? { command } : {}),
+      });
       return;
     }
-    if (target && devices.get(target)?.res.size && activeId && activeId !== target) {
+    if (target && deviceConnectionCount(devices.get(target)) && activeId && activeId !== target) {
       sendJson(res, 409, {
         ok: false,
         error: "An active playback source exists. Request a relay-owned transfer instead of sending a device snapshot.",
       });
       return;
     }
-    if (target && devices.get(target)?.res.size && (body.trackId || body.mediaUrl)) await playOn(target, body);
-    else broadcast(room(null));
-    const ok = Boolean(target && devices.get(target)?.res.size && (body.trackId || body.mediaUrl));
+    let command = null;
+    if (target && deviceConnectionCount(devices.get(target)) && (body.trackId || body.mediaUrl)) {
+      command = await playOn(target, body);
+    } else {
+      broadcast(room(null));
+    }
+    const ok = Boolean(target && deviceConnectionCount(devices.get(target)) && (body.trackId || body.mediaUrl));
     if (!ok) recordDiagnostic("play-request-rejected", { deviceId: id, targetId: target, reason: "Target is not connected or track data is missing." });
-    sendJson(res, 200, { ok, error: ok ? undefined : "Target is not connected or track data is missing.", devices: listDevices(), activeId });
+    sendJson(res, 200, {
+      ok,
+      error: ok ? undefined : "Target is not connected or track data is missing.",
+      devices: listDevices(),
+      activeId,
+      ...(target === id && command ? { command } : {}),
+    });
     return;
   }
   sendJson(res, 404, { ok: false, error: "Not found" });
@@ -2672,6 +2733,7 @@ const server = createServer((req, res) => {
       sendJson(res, 400, { ok: false, error: "Invalid relay command cursor." });
       return;
     }
+    const transferId = (url.searchParams.get("transferId") || "").slice(0, 80);
     const pendingCommands = [...pendingTransfers.values()].flatMap((pending) => [
       ...(pending.targetId === deviceId && pending.command ? [pending.command] : []),
       ...(pending.sourceId === deviceId && pending.sourceStopCommand ? [pending.sourceStopCommand] : []),
@@ -2682,7 +2744,9 @@ const server = createServer((req, res) => {
         .filter((entry) => Date.now() - entry.createdAt < 30_000 && Number(entry.command.id) > after)
         .map((entry) => entry.command);
     const commands = [...new Map(
-      [...pendingCommands, ...recentCommands].map((command) => [Number(command.id), command]),
+      [...pendingCommands, ...recentCommands]
+        .filter((command) => !transferId || command.transferId === transferId)
+        .map((command) => [Number(command.id), command]),
     ).values()].sort((left, right) => Number(left.id) - Number(right.id));
     sendJson(res, 200, {
       devices: listDevices(),
@@ -2737,15 +2801,17 @@ const server = createServer((req, res) => {
     res.flush?.();
     const keepalive = setInterval(() => {
       if (!res.destroyed) {
-        res.write(": keep-alive\n\n");
+        res.write(": keepalive\n\n");
         res.flush?.();
       }
-    }, 15_000);
+    }, 5_000);
     let bucket = devices.get(id);
     if (!bucket) {
-      bucket = { id, name, origin: "", res: new Set() };
+      bucket = { id, name, origin: "", res: new Set(), sockets: new Set() };
       devices.set(id, bucket);
     }
+    bucket.res ||= new Set();
+    bucket.sockets ||= new Set();
     bucket.name = name;
     if (kind) bucket.kind = kind;
     const forwardedProto = String(req.headers["x-forwarded-proto"] || "").split(",")[0].trim();
@@ -2764,9 +2830,9 @@ const server = createServer((req, res) => {
     res.on("close", () => {
       clearInterval(keepalive);
       bucket.res.delete(res);
-      if (!bucket.res.size) {
-        recordDiagnostic("device-disconnected", { deviceId: id });
-        devices.delete(id);
+      if (!deviceConnectionCount(bucket)) {
+        recordDiagnostic("device-disconnected", { deviceId: id, transport: "sse" });
+        if (devices.get(id) === bucket) devices.delete(id);
         if (activeId === id) {
           activeId = "";
           activeTrackId = "";
@@ -2782,6 +2848,87 @@ const server = createServer((req, res) => {
     return;
   }
   sendJson(res, 404, { ok: false, error: "Not found" });
+});
+
+const webSocketServer = new WebSocketServer({ noServer: true });
+
+server.on("upgrade", (req, socket, head) => {
+  const url = new URL(req.url || "/", `http://${req.headers.host || "localhost"}`);
+  const reject = (status, message) => {
+    socket.write(`HTTP/1.1 ${status} ${message}\r\nConnection: close\r\n\r\n`);
+    socket.destroy();
+  };
+  if (url.pathname !== "/api/connect-ws") {
+    reject(404, "Not Found");
+    return;
+  }
+  if (!relayEntitled(req)) {
+    reject(402, "Payment Required");
+    return;
+  }
+  if (!relayRateAllowed(req)) {
+    reject(429, "Too Many Requests");
+    return;
+  }
+  const id = (url.searchParams.get("device") || "").slice(0, 64);
+  const name = (url.searchParams.get("name") || "Petrify").slice(0, 40);
+  const kind = ["phone", "tablet", "laptop", "desktop"].includes(url.searchParams.get("kind") || "")
+    ? url.searchParams.get("kind")
+    : "";
+  if (!id) {
+    reject(400, "Bad Request");
+    return;
+  }
+  webSocketServer.handleUpgrade(req, socket, head, (client) => {
+    let bucket = devices.get(id);
+    if (!bucket) {
+      bucket = { id, name, origin: "", res: new Set(), sockets: new Set() };
+      devices.set(id, bucket);
+    }
+    bucket.res ||= new Set();
+    bucket.sockets ||= new Set();
+    bucket.name = name;
+    if (kind) bucket.kind = kind;
+    const forwardedProto = String(req.headers["x-forwarded-proto"] || "").split(",")[0].trim();
+    const protocol = forwardedProto === "https" ? "https" : req.socket.encrypted ? "https" : "http";
+    bucket.origin = `${protocol}://${req.headers.host || `127.0.0.1:${PORT}`}`;
+    bucket.sockets.add(client);
+    recordDiagnostic("device-connected", { deviceId: id, name, transport: "websocket" });
+    broadcast(room(null));
+    if (party.on) client.send(JSON.stringify(room({ type: "PARTY", party: partyPublic(id) })));
+    for (const pending of pendingTransfers.values()) {
+      if (pending.targetId === id && pending.command) {
+        client.send(JSON.stringify(room(pending.command)));
+      }
+    }
+    client.send(JSON.stringify(room({ type: "SYNC_READY", to: id, latestCommandId: seq - 1 })));
+
+    let alive = true;
+    const heartbeat = setInterval(() => {
+      if (!alive) {
+        client.terminate();
+        return;
+      }
+      alive = false;
+      client.ping();
+    }, 15_000);
+    client.on("pong", () => { alive = true; });
+    client.on("error", () => {});
+    client.on("close", () => {
+      clearInterval(heartbeat);
+      bucket.sockets.delete(client);
+      if (!deviceConnectionCount(bucket)) {
+        recordDiagnostic("device-disconnected", { deviceId: id, transport: "websocket" });
+        if (devices.get(id) === bucket) devices.delete(id);
+        if (activeId === id) {
+          activeId = "";
+          activeTrackId = "";
+          playbackState.delete(id);
+        }
+        broadcast(room(null));
+      }
+    });
+  });
 });
 
 function ipv4Number(address) {

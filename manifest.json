@@ -8,8 +8,8 @@
     "category": "General",
     "versions": [
       {
-        "version": "1.2.9.0",
-        "changelog": "Relay 1.2.9: updates the bundled relay with flushed SSE responses and low-latency iOS Safari command polling.",
+        "version": "1.3.0.0",
+        "changelog": "Relay 1.3.0: updates the bundled relay with flushed SSE responses and low-latency iOS Safari command polling.",
         "targetAbi": "10.10.0.0",
         "sourceUrl": "https://raw.githubusercontent.com/VW-Doktorwhom-VW/Petrify-Relay/main/build/Petrify.zip",
         "checksum": "ea53098e0447e24ea6c5ab7514a01a9a",
