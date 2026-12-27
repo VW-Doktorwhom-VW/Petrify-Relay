@@ -241,8 +241,7 @@ function targetMediaUrl(raw, target) {
 }
 
 function playbackSnapshot(body, fallbackTrackId = "") {
-  const trackId = String(body.trackId || fallbackTrackId || "");
-  const mediaUrl = String(body.mediaUrl || "");
+  const trackId = String(body.trackId || fallbackTrackId || body.mediaQueue?.[0]?.id || "");
   // Keep the 200 entries around the current song, not the first 200 of a long queue.
   const around = (list, matches) => {
     if (list.length <= 200) return list;
@@ -252,7 +251,7 @@ function playbackSnapshot(body, fallbackTrackId = "") {
   };
   const mediaQueue = Array.isArray(body.mediaQueue)
     ? around(body.mediaQueue, (item) => item?.id === trackId)
-      .filter((item) => item && typeof item.id === "string" && typeof item.url === "string")
+    .filter((item) => item && typeof item.id === "string" && typeof item.url === "string" && item.url.length > 0)
       .map((item) => ({
         id: item.id,
         title: String(item.title || ""),
@@ -263,6 +262,8 @@ function playbackSnapshot(body, fallbackTrackId = "") {
         ...(typeof item.adaptive === "boolean" ? { adaptive: item.adaptive } : {}),
       }))
     : [];
+  const currentTrack = mediaQueue.find((item) => item.id === trackId);
+  const mediaUrl = String(body.mediaUrl || currentTrack?.url || "");
   if (!mediaQueue.length && trackId && mediaUrl) {
     mediaQueue.push({
       id: trackId,
@@ -1516,7 +1517,8 @@ async function playOn(target, body) {
     ? [...pendingTransfers.entries()].find(([pendingId, pending]) =>
       pendingId !== transferId && pending.targetId === target && pending.sourceId)
     : null;
-  const sourceId = pendingForTarget?.[1].sourceId || activeId;
+  const requestedSourceId = String(body.sourceId || body.fromDeviceId || "");
+  const sourceId = requestedSourceId || pendingForTarget?.[1].sourceId || activeId || "";
   const sourceTrackId = pendingForTarget?.[1].sourceTrackId || activeTrackId;
   let sourceState = pendingForTarget?.[1].sourceState ||
     currentPlaybackState(sourceId) || { playing: false, position: 0, duration: 0 };
@@ -1524,6 +1526,10 @@ async function playOn(target, body) {
   const targetDevice = devices.get(target);
   if (activeId && activeId !== target && !transferId) stopDevice(activeId);
   const snapshot = playbackSnapshot(body, activeTrackId);
+  const currentMedia = snapshot.mediaQueue.find((item) => item.id === snapshot.trackId);
+  if (!snapshot.trackId || !(snapshot.mediaUrl || currentMedia?.url)) {
+    throw new Error("The playback snapshot has no current track URL.");
+  }
   if (transferId) {
     sourceState = {
       ...sourceState,
@@ -1537,8 +1543,8 @@ async function playOn(target, body) {
     type: "PLAY",
     id: 0,
     to: target,
-    trackId: String(body.trackId || ""),
-    mediaUrl: targetMediaUrl(snapshot.mediaUrl, targetDevice),
+    trackId: snapshot.trackId,
+    mediaUrl: targetMediaUrl(snapshot.mediaUrl || currentMedia?.url || "", targetDevice),
     title: snapshot.title,
     artist: snapshot.artist,
     album: snapshot.album,
@@ -1618,7 +1624,11 @@ async function playOn(target, body) {
         transferId,
         sourceId,
         targetId: target,
-        reason: snapshot.shouldPlay ? "source-and-target-match" : "source-not-playing",
+        reason: !snapshot.shouldPlay
+          ? "source-not-playing"
+          : !sourceId
+            ? "missing-source-id"
+            : "source-and-target-match",
       });
     }
     command.id = seq++;
@@ -1641,6 +1651,9 @@ async function playOn(target, body) {
 
 function dispatchTransferPrepare(target, snapshot, transferId, sourceWasPlaying) {
   if (!transferId || !snapshot.shouldPlay || preparedTransferIds.has(transferId)) return false;
+  snapshot = playbackSnapshot(snapshot, activeTrackId);
+  const currentMedia = snapshot.mediaQueue.find((item) => item.id === snapshot.trackId);
+  if (!snapshot.trackId || !(snapshot.mediaUrl || currentMedia?.url)) return false;
   const targetDevice = devices.get(target);
   if (!deviceConnectionCount(targetDevice)) return false;
   const command = {
@@ -1648,7 +1661,7 @@ function dispatchTransferPrepare(target, snapshot, transferId, sourceWasPlaying)
     id: seq++,
     to: target,
     trackId: snapshot.trackId,
-    mediaUrl: targetMediaUrl(snapshot.mediaUrl, targetDevice),
+    mediaUrl: targetMediaUrl(snapshot.mediaUrl || currentMedia?.url || "", targetDevice),
     title: snapshot.title,
     artist: snapshot.artist,
     album: snapshot.album,
@@ -2400,6 +2413,15 @@ async function onPost(req, res, url) {
         sendJson(res, 409, { ok: false, error: "The destination is no longer connected or the source has no current track." });
         return;
       }
+      const snapshot = playbackSnapshot(body, activeTrackId);
+      if (!snapshot.trackId || !snapshot.mediaUrl ||
+          !snapshot.mediaQueue.some((item) => item.id === snapshot.trackId && item.url)) {
+        sendJson(res, 409, {
+          ok: false,
+          error: "The playback snapshot is missing the current track URL.",
+        });
+        return;
+      }
       if (activeId && activeId !== target && id !== activeId) {
         sendJson(res, 409, {
           ok: false,
@@ -2482,10 +2504,18 @@ async function onPost(req, res, url) {
       }
       const state = currentPlaybackState(activeId);
       const reportedSnapshot = requestHasFreshSnapshot ? playbackSnapshot(body, activeTrackId) : null;
-      const snapshot = {
+      const snapshotTrackId = reportedSnapshot?.trackId || activeTrackId || cachedSnapshot.trackId;
+      const cachedCurrentMedia = cachedSnapshot.mediaQueue.find((item) => item.id === snapshotTrackId);
+      const reportedCurrentMedia = reportedSnapshot?.mediaQueue.find((item) => item.id === snapshotTrackId);
+      const snapshot = playbackSnapshot({
         ...cachedSnapshot,
         ...(reportedSnapshot || {}),
-        trackId: reportedSnapshot?.trackId || activeTrackId || cachedSnapshot.trackId,
+      trackId: snapshotTrackId,
+      mediaUrl: reportedSnapshot?.mediaUrl || cachedSnapshot.mediaUrl ||
+        reportedCurrentMedia?.url || cachedCurrentMedia?.url || "",
+      mediaQueue: reportedCurrentMedia
+        ? reportedSnapshot?.mediaQueue || cachedSnapshot.mediaQueue
+        : cachedSnapshot.mediaQueue,
         position: reportedSnapshot?.position ?? state?.position ?? cachedSnapshot.position,
         duration: reportedSnapshot?.duration || state?.duration || cachedSnapshot.duration,
         shuffle: reportedSnapshot?.shuffle ?? cachedSnapshot.shuffle,
@@ -2493,7 +2523,22 @@ async function onPost(req, res, url) {
         shouldPlay: reportedSnapshot?.shouldPlay ?? true,
         transferTo: target,
         transferId,
-      };
+      }, snapshotTrackId);
+      if (!snapshot.trackId || !snapshot.mediaUrl ||
+        !snapshot.mediaQueue.some((item) => item.id === snapshot.trackId && item.url)) {
+      recordDiagnostic("transfer-snapshot-unplayable", {
+        transferId,
+        sourceId: activeId,
+        targetId: target,
+        trackId: snapshot.trackId,
+        hasMediaUrl: snapshot.mediaUrl ? 1 : 0,
+      });
+      sendJson(res, 409, {
+        ok: false,
+        error: "The active player snapshot is missing the current track URL. Resume playback on the source and try again.",
+      });
+      return;
+      }
       playbackSnapshots.set(activeId, snapshot);
       setTransferState(transferId, "requested", {
         sourceId: activeId,
@@ -2529,7 +2574,16 @@ async function onPost(req, res, url) {
     }
     let command = null;
     if (target && deviceConnectionCount(devices.get(target)) && (body.trackId || body.mediaUrl)) {
-      command = await playOn(target, body);
+      const snapshot = playbackSnapshot(body, activeTrackId);
+      if (!snapshot.trackId || !snapshot.mediaUrl ||
+          !snapshot.mediaQueue.some((item) => item.id === snapshot.trackId && item.url)) {
+        sendJson(res, 409, {
+          ok: false,
+          error: "The playback request is missing the current track URL.",
+        });
+        return;
+      }
+      command = await playOn(target, snapshot);
     } else {
       broadcast(room(null));
     }
@@ -2911,6 +2965,9 @@ server.on("upgrade", (req, socket, head) => {
       }
       alive = false;
       client.ping();
+      if (client.readyState === WebSocket.OPEN) {
+        client.send(JSON.stringify(room({ type: "HEARTBEAT", sentAt: Date.now() })));
+      }
     }, 15_000);
     client.on("pong", () => { alive = true; });
     client.on("error", () => {});

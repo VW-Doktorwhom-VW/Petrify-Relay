@@ -62,6 +62,21 @@ public class Plugin : BasePlugin<PluginConfiguration>, IHasWebPages
 
                 ExtractEmbeddedResource(resourceName, Path.Combine(dataDir, fileName));
             }
+            const string websocketResourcePrefix = "Jellyfin.Plugin.Petrify.Resources.node_modules/ws/";
+            var websocketDirectory = Path.Combine(dataDir, "node_modules", "ws");
+            foreach (var resourceName in Assembly.GetExecutingAssembly().GetManifestResourceNames())
+            {
+                if (!resourceName.StartsWith(websocketResourcePrefix, StringComparison.Ordinal))
+                    continue;
+
+                var relativePath = resourceName[websocketResourcePrefix.Length..]
+                    .Replace('/', Path.DirectorySeparatorChar);
+                var destinationPath = Path.GetFullPath(Path.Combine(websocketDirectory, relativePath));
+                var websocketRoot = Path.GetFullPath(websocketDirectory) + Path.DirectorySeparatorChar;
+                if (!destinationPath.StartsWith(websocketRoot, StringComparison.OrdinalIgnoreCase))
+                    throw new InvalidOperationException("Invalid embedded WebSocket resource path.");
+                ExtractEmbeddedResource(resourceName, destinationPath);
+            }
             // The guest party web page is served by the relay from next to server.mjs.
             ExtractEmbeddedResource("Jellyfin.Plugin.Petrify.Resources.party-guest.html", Path.Combine(dataDir, "party-guest.html"));
 
