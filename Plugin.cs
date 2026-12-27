@@ -1,4 +1,4 @@
-﻿using System;
+using System;
 using System.Diagnostics;
 using System.IO;
 using System.IO.Compression;
@@ -129,6 +129,12 @@ public class Plugin : BasePlugin<PluginConfiguration>, IHasWebPages
         var assembly = Assembly.GetExecutingAssembly();
         using var stream = assembly.GetManifestResourceStream(resourceName);
         if (stream == null) return;
+
+        var parentDir = Path.GetDirectoryName(outputPath);
+        if (!string.IsNullOrEmpty(parentDir))
+        {
+            Directory.CreateDirectory(parentDir);
+        }
 
         using var fileStream = File.Create(outputPath);
         if (gzip)
